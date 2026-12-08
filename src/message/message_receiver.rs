@@ -927,11 +927,11 @@ impl MessageReceiver {
                     let mut found = false;
                     for r in readers.values_mut() {
                         found = true;
-                        r.delete_writer_proxy(target_guid)
+                        r.delete_writer_proxy_with_prefix(target_guid.guid_prefix)
                     }
                     for w in writers.values_mut() {
                         found = true;
-                        w.delete_reader_proxy(target_guid)
+                        w.delete_reader_proxy_with_prefix(target_guid.guid_prefix)
                     }
                     if !found {
                         warn!(
