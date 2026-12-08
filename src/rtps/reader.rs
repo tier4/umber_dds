@@ -357,40 +357,38 @@ where
         let mut rt: Vec<ReaderTimer> = Vec::new();
         let key_hash = match change_ing.key_hash {
             Some(kh) => kh,
-            None => {
-                if change_ing.payload_kind == PayloadKind::Data {
-                    match change_ing.data_value() {
-                        Some(data) => {
-                            let received_bytes = data.to_bytes();
-                            let encapsulation_kind = RepresentationIdentifier::new([
-                                received_bytes[0],
-                                received_bytes[1],
-                            ]);
-                            let _encapsulation_option = [received_bytes[2], received_bytes[3]];
-                            let endianness = match encapsulation_kind {
-                                RepresentationIdentifier::CDR_LE
-                                | RepresentationIdentifier::PL_CDR_LE => Endianness::LittleEndian,
-                                RepresentationIdentifier::CDR_BE
-                                | RepresentationIdentifier::PL_CDR_BE => Endianness::BigEndian,
-                                rep => {
-                                    let bytes = rep.bytes();
-                                    panic!(
-                                        "unexpected encapsulation_kind: [0x{:02x}, 0x{:02x}]",
-                                        bytes[0], bytes[1]
-                                    );
-                                }
-                            };
-                            match R::read_from_buffer_with_ctx(endianness, &received_bytes[4..]) {
-                                Ok(d) => d.gen_key().unwrap_or(KeyHash::ZERO),
-                                Err(_e) => KeyHash::ZERO,
+            None => match change_ing.payload_kind {
+                PayloadKind::Data => match change_ing.data_value() {
+                    Some(data) => {
+                        let received_bytes = data.to_bytes();
+                        let encapsulation_kind =
+                            RepresentationIdentifier::new([received_bytes[0], received_bytes[1]]);
+                        let _encapsulation_option = [received_bytes[2], received_bytes[3]];
+                        let endianness = match encapsulation_kind {
+                            RepresentationIdentifier::CDR_LE => Endianness::LittleEndian,
+                            RepresentationIdentifier::CDR_BE => Endianness::BigEndian,
+                            rep => {
+                                let bytes = rep.bytes();
+                                error!(
+                                    "expected encapsulation_kind CDR_LE or CDR_BE but not: [0x{:02x}, 0x{:02x}]",
+                                    bytes[0], bytes[1]
+                                );
+                                return None;
                             }
+                        };
+                        match R::read_from_buffer_with_ctx(endianness, &received_bytes[4..]) {
+                            Ok(d) => d.gen_key().unwrap_or(KeyHash::ZERO),
+                            Err(_e) => KeyHash::ZERO,
                         }
-                        None => KeyHash::ZERO,
                     }
-                } else {
+                    None => KeyHash::ZERO,
+                },
+                PayloadKind::Key => {
+                    // Based on packet captures of Cyclone DDS and Fast DDS, no cases where PID_KEYHASH is included in Key were observed, so this case is not expected (it is assumed to be included in InlineQoS).
                     KeyHash::ZERO
                 }
-            }
+                PayloadKind::Empty => KeyHash::ZERO,
+            },
         };
         let ih = {
             let mut w = self.reader_cache.write();
