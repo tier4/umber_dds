@@ -193,12 +193,15 @@ impl<R: for<'a> Readable<'a, Endianness> + DdsData> DataReader<R> {
                 let endianness = match encapsulation_kind {
                     RepresentationIdentifier::CDR_LE => Endianness::LittleEndian,
                     RepresentationIdentifier::CDR_BE => Endianness::BigEndian,
+                    RepresentationIdentifier::PL_CDR_BE | RepresentationIdentifier::PL_CDR_LE => {
+                        // payload is Key
+                        v.push(DataSample::new(None, *si));
+                        continue;
+                    }
                     rep => {
-                        let bytes = rep.bytes();
-                        panic!(
-                            "unexpected encapsulation_kind: [0x{:02x}, 0x{:02x}]",
-                            bytes[0], bytes[1]
-                        )
+                        error!("unknown RepresentationIdentifier: {:?}", rep.bytes());
+                        v.push(DataSample::new(None, *si));
+                        continue;
                     }
                 };
                 match R::read_from_buffer_with_ctx(endianness, &received_bytes[4..]) {
