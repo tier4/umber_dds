@@ -407,6 +407,7 @@ where
                             .qos
                             .ownership_strength(),
                         self.qos.resource_limits(),
+                        self.is_keyed(),
                     ),
                 )
         };

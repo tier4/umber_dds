@@ -104,7 +104,11 @@ impl<W: Writable<Endianness> + DdsData> DataWriter<W> {
             if let Some(kh) = key_hash {
                 let mut w = self.whc.write();
                 w.key_hash2instance_handle(kh)
-                    .unwrap_or(w.writer_register_instance(kh, self.qos.resource_limits()))
+                    .unwrap_or(w.writer_register_instance(
+                        kh,
+                        self.qos.resource_limits(),
+                        self.is_keyed,
+                    ))
             } else {
                 InstanceHandle::HANDLE_NO_DATA
             }

@@ -453,7 +453,11 @@ impl Writer {
 
             let key_hash = builtin_data_kh.unwrap_or(KeyHash::ZERO);
             w.key_hash2instance_handle(key_hash)
-                .unwrap_or(w.writer_register_instance(key_hash, self.qos.resource_limits()))
+                .unwrap_or(w.writer_register_instance(
+                    key_hash,
+                    self.qos.resource_limits(),
+                    self.is_keyed,
+                ))
         };
         let a_change = CacheChange::new(
             ChangeKind::Alive,

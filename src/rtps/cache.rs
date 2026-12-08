@@ -407,6 +407,7 @@ impl HistoryCache {
         &mut self,
         keyhash: KeyHash,
         resource_limits: ResourceLimits,
+        is_keyed: bool,
     ) -> InstanceHandle {
         assert_eq!(self.hc_type, HistoryCacheType::Writer);
         if let Some(ih) = self.keyhash_instancehandle.get_by_left(&keyhash) {
@@ -417,7 +418,12 @@ impl HistoryCache {
             if instance_num > max_instance - 1 {
                 unimplemented!("reached ResourceLimits.max_instance");
             }
-            let ih = InstanceHandle::new(self.next_ih);
+
+            let ih = if is_keyed {
+                InstanceHandle::new(self.next_ih)
+            } else {
+                InstanceHandle::HANDLE_NO_KEY
+            };
             self.keyhash_instancehandle.insert(keyhash, ih);
             debug!("writer_register_instance: {}", ih);
             self.instance_state.insert(ih, InstanceState::new());
@@ -433,6 +439,7 @@ impl HistoryCache {
         owner_ship: Ownership,
         owner_ship_strength: OwnershipStrength,
         resource_limits: ResourceLimits,
+        is_keyed: bool,
     ) -> InstanceHandle {
         assert_eq!(self.hc_type, HistoryCacheType::Reader);
         let max_instance = resource_limits.max_instance as usize;
@@ -443,9 +450,13 @@ impl HistoryCache {
         let ih = if let Some(ih) = self.keyhash_instancehandle.get_by_left(&keyhash) {
             *ih
         } else {
-            let ih = InstanceHandle::new(self.next_ih);
-            self.next_ih += 1;
-            ih
+            if is_keyed {
+                let h = InstanceHandle::new(self.next_ih);
+                self.next_ih += 1;
+                h
+            } else {
+                InstanceHandle::HANDLE_NO_KEY
+            }
         };
         self.keyhash_instancehandle.insert(keyhash, ih);
         debug!("reader_register_instance: {}", ih);
