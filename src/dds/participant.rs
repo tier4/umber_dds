@@ -53,6 +53,10 @@ use awkernel_sync::{mcs::MCSNode, mutex::Mutex};
 pub struct DomainParticipant {
     inner: Arc<Mutex<DomainParticipantInner>>,
     owner: bool,
+    drop_entity_sender: mio_channel::Sender<GUID>,
+    ev_loop_handler: Option<thread::JoinHandle<()>>,
+    discovery_handler: Option<thread::JoinHandle<()>>,
+    event_loop_stop_sender: mio_channel::SyncSender<()>,
 }
 
 impl Clone for DomainParticipant {
@@ -60,6 +64,10 @@ impl Clone for DomainParticipant {
         Self {
             inner: self.inner.clone(),
             owner: false,
+            drop_entity_sender: self.drop_entity_sender.clone(),
+            ev_loop_handler: None,
+            discovery_handler: None,
+            event_loop_stop_sender: self.event_loop_stop_sender.clone(),
         }
     }
 }
@@ -133,13 +141,16 @@ impl DomainParticipant {
             participant_msg_cmd_sender,
             dp_network_interfaces.clone(),
             participant_config,
-            drop_entity_sender,
-            event_loop_stop_sender.clone(),
+            drop_entity_sender.clone(),
             small_rng,
         );
-        let dp = Self {
+        let mut dp = Self {
             inner: Arc::new(Mutex::new(dp_inner)),
             owner: true,
+            drop_entity_sender,
+            ev_loop_handler: None,
+            discovery_handler: None,
+            event_loop_stop_sender: event_loop_stop_sender.clone(),
         };
         let (be, be_ing) = create_builtin_endpoints(&dp);
         let mut node = MCSNode::new();
@@ -173,7 +184,7 @@ impl DomainParticipant {
             })
             .expect("failed to spawn EventLoop thread");
         let mut node = MCSNode::new();
-        dp.inner.lock(&mut node).ev_loop_handler = Some(ev_loop_handler);
+        dp.ev_loop_handler = Some(ev_loop_handler);
         let spdp_data_kh = dp.inner.lock(&mut node).spdp_data_kh;
 
         let dp_clone = dp.clone();
@@ -196,8 +207,7 @@ impl DomainParticipant {
                 discovery.discovery_loop();
             })
             .expect("failed to spawn discovery thread");
-        let mut node = MCSNode::new();
-        dp.inner.lock(&mut node).discovery_handler = Some(discovery_handler);
+        dp.discovery_handler = Some(discovery_handler);
 
         info!("created new Participant {}", dp.guid());
         dp
@@ -280,6 +290,40 @@ impl DomainParticipant {
         let mut node = MCSNode::new();
         self.inner.lock(&mut node).set_default_topic_qos(qos);
     }
+
+    /// The shutdown messages for DataWriter and DataReader (`DATA(w[UD])` / `DATA(r[UD])`) are normally sent from their respective destructors.
+    ///
+    /// However, if the destructor of the DomainParticipant (owner) runs before the destructors of the DataWriter or DataReader, these shutdown messages may not be sent.
+    ///
+    /// To prevent this problem, the DomainParticipant keeps the GUIDs of the DataWriters and DataReaders it creates.
+    /// The DomainParticipant destructor then attempts to send shutdown messages for these GUIDs.
+    /// This ensures that the shutdown messages are sent even if the destructors of the individual entities are not executed.
+    fn shutdown(&mut self, my_guid: GUID, entity: &Vec<GUID>) {
+        let Some(ev_loop_handler) = self.ev_loop_handler.take() else {
+            warn!("DomainParticipantInner::shutdown() called, but already EventLoop thread handler taken");
+            return;
+        };
+        trace!("DomainParticipantInner::shutdown() called");
+        let discovery_handler = self
+            .discovery_handler
+            .take()
+            .expect("failed get discovery_handler");
+        for guid in entity {
+            self.drop_entity_sender
+                .send(*guid)
+                .expect("failed send drop_entity_sender");
+        }
+        self.drop_entity_sender
+            .send(my_guid)
+            .expect("failed send drop_entity_sender");
+        self.event_loop_stop_sender
+            .send(())
+            .expect("failed send event_loop_stop_sender");
+        ev_loop_handler.join().unwrap();
+        trace!("EventLoop thread joined");
+        discovery_handler.join().unwrap();
+        trace!("Discovery thread joined");
+    }
 }
 
 impl Drop for DomainParticipant {
@@ -287,7 +331,11 @@ impl Drop for DomainParticipant {
         if self.owner {
             trace!("owner Participant::drop() called");
             let mut node = MCSNode::new();
-            self.inner.lock(&mut node).shutdown();
+            let inner = self.inner.lock(&mut node);
+            let guid = inner.my_guid;
+            let entity = inner.entity.clone();
+            drop(inner);
+            self.shutdown(guid, &entity);
         }
     }
 }
@@ -299,8 +347,6 @@ pub(crate) struct DomainParticipantInner {
     create_writer_sender: mio_channel::SyncSender<WriterIngredients>,
     create_reader_sender: mio_channel::SyncSender<Box<dyn ReaderIngredientsType>>,
     drop_entity_sender: mio_channel::Sender<GUID>,
-    ev_loop_handler: Option<thread::JoinHandle<()>>,
-    discovery_handler: Option<thread::JoinHandle<()>>,
     entity_key_generator: AtomicU32,
     default_publisher_qos: PublisherQosPolicies,
     default_subscriber_qos: SubscriberQosPolicies,
@@ -311,7 +357,6 @@ pub(crate) struct DomainParticipantInner {
     _spdp_data: SPDPdiscoveredParticipantData,
     serialized_spdp_data: SerializedPayload,
     spdp_data_kh: Option<KeyHash>,
-    event_loop_stop_sender: mio_channel::SyncSender<()>,
     entity: Vec<GUID>,
 }
 
@@ -323,7 +368,6 @@ impl DomainParticipantInner {
         network_interfaces: Vec<Ipv4Addr>,
         participant_config: ParticipantConfig,
         drop_entity_sender: mio_channel::Sender<GUID>,
-        event_loop_stop_sender: mio_channel::SyncSender<()>,
         small_rng: &mut SmallRng,
     ) -> (DomainParticipantInner, EvLoopIngredients) {
         let mut socket_list: BTreeMap<mio_v06::Token, UdpSocket> = BTreeMap::new();
@@ -429,8 +473,6 @@ impl DomainParticipantInner {
             create_writer_sender,
             create_reader_sender,
             drop_entity_sender,
-            ev_loop_handler: None,
-            discovery_handler: None,
             // largest pre-difined entityKey is {00, 02, 01} @DDS-Security 1.1
             // entity_key of user difined entity start {00, 03, 00}
             entity_key_generator: AtomicU32::new(0x0300),
@@ -443,7 +485,6 @@ impl DomainParticipantInner {
             _spdp_data: spdp_data,
             spdp_data_kh,
             serialized_spdp_data,
-            event_loop_stop_sender,
             entity: Vec::new(),
         };
         let ev_loop_ing = EvLoopIngredients {
@@ -575,40 +616,6 @@ impl DomainParticipantInner {
     }
     pub fn set_default_topic_qos(&mut self, qos: TopicQosPolicies) {
         self.default_topic_qos = qos;
-    }
-
-    /// The shutdown messages for DataWriter and DataReader (`DATA(w[UD])` / `DATA(r[UD])`) are normally sent from their respective destructors.
-    ///
-    /// However, if the destructor of the DomainParticipant (owner) runs before the destructors of the DataWriter or DataReader, these shutdown messages may not be sent.
-    ///
-    /// To prevent this problem, the DomainParticipant keeps the GUIDs of the DataWriters and DataReaders it creates.
-    /// The DomainParticipant destructor then attempts to send shutdown messages for these GUIDs.
-    /// This ensures that the shutdown messages are sent even if the destructors of the individual entities are not executed.
-    fn shutdown(&mut self) {
-        let Some(ev_loop_handler) = self.ev_loop_handler.take() else {
-            warn!("DomainParticipantInner::shutdown() called, but already EventLoop thread handler taken");
-            return;
-        };
-        trace!("DomainParticipantInner::shutdown() called");
-        let discovery_handler = self
-            .discovery_handler
-            .take()
-            .expect("failed get discovery_handler");
-        for guid in &self.entity {
-            self.drop_entity_sender
-                .send(*guid)
-                .expect("failed send drop_entity_sender");
-        }
-        self.drop_entity_sender
-            .send(self.my_guid)
-            .expect("failed send drop_entity_sender");
-        self.event_loop_stop_sender
-            .send(())
-            .expect("failed send event_loop_stop_sender");
-        ev_loop_handler.join().unwrap();
-        trace!("EventLoop thread joined");
-        discovery_handler.join().unwrap();
-        trace!("Discovery thread joined");
     }
 }
 
