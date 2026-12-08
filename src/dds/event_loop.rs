@@ -321,7 +321,7 @@ impl EventLoop {
                     let now = Timestamp::now().expect("failed get Timestamp::now");
                     let duration = (*ts + *lifespan_duration)
                         .checked_duration_since(&now)
-                        .unwrap();
+                        .unwrap_or(CoreDuration::ZERO);
                     self.reader_lifespan_timer
                         .set_timeout(duration, (*reader_entity_id, *hc_key));
                     trace!(
