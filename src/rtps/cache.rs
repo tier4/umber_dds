@@ -415,7 +415,7 @@ impl HistoryCache {
         } else {
             let max_instance = resource_limits.max_instance as usize;
             let instance_num = self.keyhash_instancehandle.len();
-            if instance_num > max_instance - 1 {
+            if instance_num + 1 > max_instance {
                 unimplemented!("reached ResourceLimits.max_instance");
             }
 
@@ -447,7 +447,7 @@ impl HistoryCache {
         } else {
             let max_instance = resource_limits.max_instance as usize;
             let instance_num = self.keyhash_instancehandle.len();
-            if instance_num >= max_instance {
+            if instance_num + 1 > max_instance {
                 unimplemented!("reached ResourceLimits.max_instance");
             }
             if is_keyed {
@@ -720,14 +720,14 @@ impl HistoryCache {
             let max_samples_per_instance = resource_limits.max_samples_per_instanse;
             if let Some(instance_ts2key) = self.instance_handle2key_ts.get(&ih) {
                 if max_samples_per_instance != LENGTH_UNLIMITED
-                    && instance_ts2key.len() + 1 >= max_samples_per_instance as usize
+                    && instance_ts2key.len() + 1 > max_samples_per_instance as usize
                 {
                     // reach ResourceLimits.max_samples_per_instance
                     let oldest_key = instance_ts2key[0];
                     handle_resource_limits!(oldest_key);
                 }
             }
-            if max_samples != LENGTH_UNLIMITED && self.changes.len() + 1 >= max_samples as usize {
+            if max_samples != LENGTH_UNLIMITED && self.changes.len() + 1 > max_samples as usize {
                 // reach ResourceLimits.max_samples
                 // DDS v1.4 spec, 2.2.3.19 RESOURCE_LIMITS
                 // The behavior in this case depends on the setting for the RELIABILITY QoS.
