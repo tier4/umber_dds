@@ -585,7 +585,16 @@ impl HistoryCache {
             if let Some(wiv) = self.remote_writer_instance_state.get_mut(&ih) {
                 if let Some(wi) = wiv.get_mut(&change.writer_guid) {
                     owner_ship = Some(wi.owner_ship);
-                    if data_msg_kind == DataMsgKind::Data {
+                    if data_msg_kind == DataMsgKind::Data
+                        || (data_msg_kind == DataMsgKind::DataStateUpdate
+                            && change.inline_qos.and_then(|iq| iq.status_info).map_or(
+                                false,
+                                |si| {
+                                    !si.contains(StatusInfoFlag::Disposed)
+                                        && !si.contains(StatusInfoFlag::Unregistered)
+                                },
+                            ))
+                    {
                         self.update_remote_instance_state(
                             ih,
                             WriterInstanceStateKind::Alive,
