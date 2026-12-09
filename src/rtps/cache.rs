@@ -325,6 +325,13 @@ pub(crate) struct HistoryCache {
     min_seq_num: Option<SequenceNumber>,
     max_seq_num: Option<SequenceNumber>,
     next_ih: u32,
+    /// Currently, even when an instance transitions to the `NotAlive` state, it is not removed
+    /// from `keyhash_instancehandle`, which consumes the `max_instance` limit.
+    /// This is necessary to keep track of `no_writers_generation_count` and `disposed_generation_count`.
+    ///
+    /// This issue can be resolved by introducing `not_alive_keyhash_instancehandle`: when an instance
+    /// transitions to `NotAlive`, its entry is removed from `keyhash_instancehandle` and registered
+    /// in `not_alive_keyhash_instancehandle` instead.
     keyhash_instancehandle: BiMap<KeyHash, InstanceHandle>,
     instance_state: BTreeMap<InstanceHandle, InstanceState>,
     // only use type Reader
