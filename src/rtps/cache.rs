@@ -442,14 +442,14 @@ impl HistoryCache {
         is_keyed: bool,
     ) -> InstanceHandle {
         assert_eq!(self.hc_type, HistoryCacheType::Reader);
-        let max_instance = resource_limits.max_instance as usize;
-        let instance_num = self.keyhash_instancehandle.len();
-        if instance_num > max_instance - 1 {
-            unimplemented!("reached ResourceLimits.max_instance");
-        }
         let ih = if let Some(ih) = self.keyhash_instancehandle.get_by_left(&keyhash) {
             *ih
         } else {
+            let max_instance = resource_limits.max_instance as usize;
+            let instance_num = self.keyhash_instancehandle.len();
+            if instance_num >= max_instance {
+                unimplemented!("reached ResourceLimits.max_instance");
+            }
             if is_keyed {
                 let h = InstanceHandle::new(self.next_ih);
                 self.next_ih += 1;
