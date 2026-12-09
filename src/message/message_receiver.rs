@@ -519,6 +519,12 @@ impl MessageReceiver {
 
         if flag.contains(DataFlag::Data) && !flag.contains(DataFlag::Key) {
             // the serializedPayload element is interpreted as the value of the dtat-object
+            if data.serialized_payload.is_none() {
+                return Err(MessageError::Error(
+                    "received DATA with DataFlag is set but not contains serializedPayload"
+                        .to_string(),
+                ));
+            }
         }
 
         let key_hash = inline_qos.unwrap_or(InlineQos::empty()).key_hash;
