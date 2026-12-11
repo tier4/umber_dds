@@ -702,9 +702,9 @@ where
             writer_guid
         );
         if let Some(writer_proxy) = self.matched_writers.get(&writer_guid) {
-            let mut missign_seq_num_set = Vec::new();
+            let mut missing_seq_num_set = Vec::new();
             for change in writer_proxy.missing_changes() {
-                missign_seq_num_set.push(change);
+                missing_seq_num_set.push(change);
             }
             // rtps 2.3 spec 8.4.12.2.4 say, "missing_seq_num_set.base := the_writer_proxy.available_changes_max() + 1;",
             // but this have problem.
@@ -712,7 +712,7 @@ where
             // and set is [SeqNum(1)]. Bitmap can't represent value which is smaller than base.
             // So, On RustDDS, when there is some missing SeqNum, base is set to the smallest
             // SeqNum on the set.
-            let missign_seq_num_set_base = if missign_seq_num_set.is_empty() {
+            let missing_seq_num_set_base = if missing_seq_num_set.is_empty() {
                 let base = writer_proxy.available_changes_max() + SequenceNumber(1);
                 if let Some(state) = self.writer_communication_state.get_mut(&writer_guid) {
                     *state = ReaderState::Expect(base);
@@ -726,15 +726,15 @@ where
             } else {
                 if let Some(state) = self.writer_communication_state.get_mut(&writer_guid) {
                     let mut waiting = BTreeSet::new();
-                    missign_seq_num_set.iter().for_each(|seq| {
+                    missing_seq_num_set.iter().for_each(|seq| {
                         waiting.insert(*seq);
                     });
                     *state = ReaderState::Waiting(waiting);
                 }
-                *missign_seq_num_set.iter().min().unwrap()
+                *missing_seq_num_set.iter().min().unwrap()
             };
             let reader_sn_state =
-                SequenceNumberSet::from_vec(missign_seq_num_set_base, missign_seq_num_set);
+                SequenceNumberSet::from_vec(missing_seq_num_set_base, missing_seq_num_set);
             let ll_u = if let Some(ll_u) = Self::get_unicast_ll_from_proxy(self_guid, writer_proxy)
             {
                 ll_u
