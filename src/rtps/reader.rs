@@ -365,8 +365,10 @@ where
                             RepresentationIdentifier::new([received_bytes[0], received_bytes[1]]);
                         let _encapsulation_option = [received_bytes[2], received_bytes[3]];
                         let endianness = match encapsulation_kind {
-                            RepresentationIdentifier::CDR_LE => Endianness::LittleEndian,
-                            RepresentationIdentifier::CDR_BE => Endianness::BigEndian,
+                            RepresentationIdentifier::CDR_LE
+                            | RepresentationIdentifier::PL_CDR_LE => Endianness::LittleEndian,
+                            RepresentationIdentifier::CDR_BE
+                            | RepresentationIdentifier::PL_CDR_BE => Endianness::BigEndian,
                             rep => {
                                 let bytes = rep.bytes();
                                 error!(
