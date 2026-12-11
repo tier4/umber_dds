@@ -1,15 +1,22 @@
-use speedy::{Endianness, Writable};
+use speedy::{Endianness, Readable, Writable};
 
-#[derive(Debug)]
+#[derive(Debug, PartialOrd, PartialEq, Ord, Eq, Clone, Copy, Readable, Writable)]
 pub struct KeyHash {
-    _hash: [u8; 16],
+    hash: [u8; 16],
 }
 
 impl KeyHash {
+    pub const ZERO: Self = Self { hash: [0; 16] };
     pub fn new(bytes: &[u8]) -> Self {
         let mut hash_in = [0u8; 16];
         hash_in.copy_from_slice(bytes);
-        Self { _hash: hash_in }
+        Self { hash: hash_in }
+    }
+    pub fn to_bits(&self) -> [u8; 16] {
+        self.hash
+    }
+    pub fn to_vec_u8(&self) -> Vec<u8> {
+        Vec::from(&self.hash)
     }
 }
 
@@ -45,7 +52,9 @@ impl KeyHash {
 /// You can specify key to any type that implements the [`Key`] trait.
 /// If some key is specified, you need to import `cdr::{CdrBe, Infinite}`
 pub trait DdsData {
+    type KeyHolder: Send;
     fn gen_key(&self) -> Option<KeyHash>;
+    fn gen_key_holder(&self) -> Option<Self::KeyHolder>;
     /// Return type name of Topic.
     ///
     /// The default value is the name of the struct.
@@ -98,10 +107,10 @@ mod test {
 
         let keyhash = shape.gen_key().unwrap();
         assert_eq!(
-            keyhash._hash,
+            keyhash.hash,
             [
-                0x00, 0x00, 0x00, 0x04, 0x52, 0x45, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00
+                0xd3, 0x6d, 0xe8, 0x65, 0xfa, 0xc2, 0x95, 0x15, 0x5f, 0x18, 0xdf, 0x71, 0x57, 0xb2,
+                0x17, 0xe6
             ]
         )
     }

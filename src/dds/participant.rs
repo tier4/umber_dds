@@ -12,12 +12,13 @@ use crate::message::{
     submessage::element::{Locator, RepresentationIdentifier, SerializedPayload},
 };
 use crate::network::{net_util::*, udp_sender::UdpSender};
-use crate::rtps::reader::ReaderIngredients;
+use crate::rtps::reader::ReaderIngredientsType;
 use crate::rtps::writer::WriterIngredients;
 use crate::structure::{RTPSEntity, VendorId};
 use crate::{
     dds::{
         event_loop::EventLoop,
+        key::KeyHash,
         publisher::Publisher,
         qos::{
             PublisherQos, PublisherQosBuilder, PublisherQosPolicies, SubscriberQos,
@@ -38,7 +39,7 @@ use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration as CoreDuration;
 use enumflags2::make_bitflags;
-use log::info;
+use log::{info, trace, warn};
 use mio_extras::channel as mio_channel;
 use mio_v06::net::UdpSocket;
 use rand::rngs::SmallRng;
@@ -49,9 +50,26 @@ use awkernel_sync::{mcs::MCSNode, mutex::Mutex};
 /// DDS DomainParticipant
 ///
 /// factory for the Publisher, Subscriber and Topic.
-#[derive(Clone)]
 pub struct DomainParticipant {
     inner: Arc<Mutex<DomainParticipantInner>>,
+    owner: bool,
+    drop_entity_sender: mio_channel::Sender<GUID>,
+    ev_loop_handler: Option<thread::JoinHandle<()>>,
+    discovery_handler: Option<thread::JoinHandle<()>>,
+    event_loop_stop_sender: mio_channel::SyncSender<()>,
+}
+
+impl Clone for DomainParticipant {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            owner: false,
+            drop_entity_sender: self.drop_entity_sender.clone(),
+            ev_loop_handler: None,
+            discovery_handler: None,
+            event_loop_stop_sender: self.event_loop_stop_sender.clone(),
+        }
+    }
 }
 
 impl RTPSEntity for DomainParticipant {
@@ -65,7 +83,7 @@ struct EvLoopIngredients {
     socket_list: BTreeMap<mio_v06::Token, UdpSocket>,
     udp_sender: UdpSender,
     create_writer_receiver: mio_extras::channel::Receiver<WriterIngredients>,
-    create_reader_receiver: mio_extras::channel::Receiver<ReaderIngredients>,
+    create_reader_receiver: mio_extras::channel::Receiver<Box<dyn ReaderIngredientsType>>,
 }
 
 impl DomainParticipant {
@@ -115,27 +133,36 @@ impl DomainParticipant {
             network_interfaces
         };
 
+        let (drop_entity_sender, drop_entity_receiver) = mio_channel::channel();
+        let (event_loop_stop_sender, event_loop_stop_receiver) = mio_channel::sync_channel(1);
+
         let (dp_inner, ev_loop_ing) = DomainParticipantInner::new(
             domain_id,
             participant_msg_cmd_sender,
             dp_network_interfaces.clone(),
             participant_config,
+            drop_entity_sender.clone(),
             small_rng,
         );
-        let dp = Self {
+        let mut dp = Self {
             inner: Arc::new(Mutex::new(dp_inner)),
+            owner: true,
+            drop_entity_sender,
+            ev_loop_handler: None,
+            discovery_handler: None,
+            event_loop_stop_sender: event_loop_stop_sender.clone(),
         };
         let (be, be_ing) = create_builtin_endpoints(&dp);
         let mut node = MCSNode::new();
         let serialized_spdp_data = dp.inner.lock(&mut node).serialized_spdp_data.clone();
+        let spdp_data_kh = dp.inner.lock(&mut node).spdp_data_kh;
 
         let serialized_spdp_data_clone = serialized_spdp_data.clone();
-        let dp_clone = dp.clone();
         let discovery_db_clone = discovery_db.clone();
+        let guid_prefix = dp.guid_prefix();
         let ev_loop_handler = thread::Builder::new()
             .name("EventLoop".to_string())
             .spawn(move || {
-                let guid_prefix = dp_clone.guid_prefix();
                 let ev_loop = EventLoop::new(
                     domain_id,
                     guid_prefix,
@@ -149,33 +176,38 @@ impl DomainParticipant {
                     discovery_db_clone,
                     discdb_update_receiver,
                     serialized_spdp_data_clone,
+                    spdp_data_kh,
                     be_ing,
+                    event_loop_stop_receiver,
                 );
                 ev_loop.event_loop();
             })
             .expect("failed to spawn EventLoop thread");
         let mut node = MCSNode::new();
-        dp.inner.lock(&mut node).ev_loop_handler = Some(ev_loop_handler);
+        dp.ev_loop_handler = Some(ev_loop_handler);
+        let spdp_data_kh = dp.inner.lock(&mut node).spdp_data_kh;
 
         let dp_clone = dp.clone();
         let discovery_handler = Builder::new()
             .name(String::from("discovery"))
-            .spawn(|| {
+            .spawn(move || {
                 let mut discovery = Discovery::new(
                     dp_clone,
                     be,
                     discovery_db,
                     serialized_spdp_data,
+                    spdp_data_kh,
+                    drop_entity_receiver,
                     discdb_update_sender,
                     notify_new_writer_receiver,
                     notify_new_reader_receiver,
                     participant_msg_cmd_receiver,
+                    event_loop_stop_sender,
                 );
                 discovery.discovery_loop();
             })
             .expect("failed to spawn discovery thread");
-        let mut node = MCSNode::new();
-        dp.inner.lock(&mut node).discovery_handler = Some(discovery_handler);
+        dp.discovery_handler = Some(discovery_handler);
 
         info!("created new Participant {}", dp.guid());
         dp
@@ -191,6 +223,10 @@ impl DomainParticipant {
         self.inner
             .lock(&mut node)
             .create_subscriber(self.clone(), qos)
+    }
+    pub(crate) fn register_entity(&self, entity: GUID) {
+        let mut node = MCSNode::new();
+        self.inner.lock(&mut node).register_entity(entity)
     }
     pub fn create_topic<D: DdsData>(&self, name: String, qos: TopicQos) -> Topic {
         let mut node = MCSNode::new();
@@ -254,6 +290,54 @@ impl DomainParticipant {
         let mut node = MCSNode::new();
         self.inner.lock(&mut node).set_default_topic_qos(qos);
     }
+
+    /// The shutdown messages for DataWriter and DataReader (`DATA(w[UD])` / `DATA(r[UD])`) are normally sent from their respective destructors.
+    ///
+    /// However, if the destructor of the DomainParticipant (owner) runs before the destructors of the DataWriter or DataReader, these shutdown messages may not be sent.
+    ///
+    /// To prevent this problem, the DomainParticipant keeps the GUIDs of the DataWriters and DataReaders it creates.
+    /// The DomainParticipant destructor then attempts to send shutdown messages for these GUIDs.
+    /// This ensures that the shutdown messages are sent even if the destructors of the individual entities are not executed.
+    fn shutdown(&mut self, my_guid: GUID, entity: &Vec<GUID>) {
+        let Some(ev_loop_handler) = self.ev_loop_handler.take() else {
+            warn!("DomainParticipantInner::shutdown() called, but already EventLoop thread handler taken");
+            return;
+        };
+        trace!("DomainParticipantInner::shutdown() called");
+        let discovery_handler = self
+            .discovery_handler
+            .take()
+            .expect("failed get discovery_handler");
+        for guid in entity {
+            self.drop_entity_sender
+                .send(*guid)
+                .expect("failed send drop_entity_sender");
+        }
+        self.drop_entity_sender
+            .send(my_guid)
+            .expect("failed send drop_entity_sender");
+        self.event_loop_stop_sender
+            .send(())
+            .expect("failed send event_loop_stop_sender");
+        ev_loop_handler.join().unwrap();
+        trace!("EventLoop thread joined");
+        discovery_handler.join().unwrap();
+        trace!("Discovery thread joined");
+    }
+}
+
+impl Drop for DomainParticipant {
+    fn drop(&mut self) {
+        if self.owner {
+            trace!("owner Participant::drop() called");
+            let mut node = MCSNode::new();
+            let inner = self.inner.lock(&mut node);
+            let guid = inner.my_guid;
+            let entity = inner.entity.clone();
+            drop(inner);
+            self.shutdown(guid, &entity);
+        }
+    }
 }
 
 pub(crate) struct DomainParticipantInner {
@@ -261,9 +345,8 @@ pub(crate) struct DomainParticipantInner {
     participant_id: u16,
     pub my_guid: GUID,
     create_writer_sender: mio_channel::SyncSender<WriterIngredients>,
-    create_reader_sender: mio_channel::SyncSender<ReaderIngredients>,
-    ev_loop_handler: Option<thread::JoinHandle<()>>,
-    discovery_handler: Option<thread::JoinHandle<()>>,
+    create_reader_sender: mio_channel::SyncSender<Box<dyn ReaderIngredientsType>>,
+    drop_entity_sender: mio_channel::Sender<GUID>,
     entity_key_generator: AtomicU32,
     default_publisher_qos: PublisherQosPolicies,
     default_subscriber_qos: SubscriberQosPolicies,
@@ -273,6 +356,8 @@ pub(crate) struct DomainParticipantInner {
     network_interfaces: Vec<Ipv4Addr>,
     _spdp_data: SPDPdiscoveredParticipantData,
     serialized_spdp_data: SerializedPayload,
+    spdp_data_kh: Option<KeyHash>,
+    entity: Vec<GUID>,
 }
 
 impl DomainParticipantInner {
@@ -282,6 +367,7 @@ impl DomainParticipantInner {
         participant_msg_cmd_sender: mio_channel::SyncSender<ParticipantMessageCmd>,
         network_interfaces: Vec<Ipv4Addr>,
         participant_config: ParticipantConfig,
+        drop_entity_sender: mio_channel::Sender<GUID>,
         small_rng: &mut SmallRng,
     ) -> (DomainParticipantInner, EvLoopIngredients) {
         let mut socket_list: BTreeMap<mio_v06::Token, UdpSocket> = BTreeMap::new();
@@ -338,7 +424,7 @@ impl DomainParticipantInner {
         let (create_writer_sender, create_writer_receiver) =
             mio_channel::sync_channel::<WriterIngredients>(10);
         let (create_reader_sender, create_reader_receiver) =
-            mio_channel::sync_channel::<ReaderIngredients>(10);
+            mio_channel::sync_channel::<Box<dyn ReaderIngredientsType>>(10);
 
         let my_guid = GUID::new_participant_guid(small_rng);
 
@@ -372,6 +458,7 @@ impl DomainParticipantInner {
             Some(0),
             participant_config.lease_duration.into(),
         );
+        let spdp_data_kh = spdp_data.gen_key();
         let serialized_spdp_data =
             SerializedPayload::new_from_cdr_data(&spdp_data, RepresentationIdentifier::PL_CDR_LE);
 
@@ -385,8 +472,7 @@ impl DomainParticipantInner {
             my_guid,
             create_writer_sender,
             create_reader_sender,
-            ev_loop_handler: None,
-            discovery_handler: None,
+            drop_entity_sender,
             // largest pre-difined entityKey is {00, 02, 01} @DDS-Security 1.1
             // entity_key of user difined entity start {00, 03, 00}
             entity_key_generator: AtomicU32::new(0x0300),
@@ -397,7 +483,9 @@ impl DomainParticipantInner {
             participant_config,
             network_interfaces,
             _spdp_data: spdp_data,
+            spdp_data_kh,
             serialized_spdp_data,
+            entity: Vec::new(),
         };
         let ev_loop_ing = EvLoopIngredients {
             socket_list,
@@ -421,6 +509,7 @@ impl DomainParticipantInner {
                 dp,
                 self.create_writer_sender.clone(),
                 self.participant_msg_cmd_sender.clone(),
+                self.drop_entity_sender.clone(),
             ),
             PublisherQos::Policies(q) => Publisher::new(
                 guid,
@@ -428,6 +517,7 @@ impl DomainParticipantInner {
                 dp,
                 self.create_writer_sender.clone(),
                 self.participant_msg_cmd_sender.clone(),
+                self.drop_entity_sender.clone(),
             ),
         }
     }
@@ -443,11 +533,20 @@ impl DomainParticipantInner {
                 self.default_subscriber_qos.clone(),
                 dp,
                 self.create_reader_sender.clone(),
+                self.drop_entity_sender.clone(),
             ),
-            SubscriberQos::Policies(q) => {
-                Subscriber::new(guid, *q, dp, self.create_reader_sender.clone())
-            }
+            SubscriberQos::Policies(q) => Subscriber::new(
+                guid,
+                *q,
+                dp,
+                self.create_reader_sender.clone(),
+                self.drop_entity_sender.clone(),
+            ),
         }
+    }
+
+    fn register_entity(&mut self, entity: GUID) {
+        self.entity.push(entity);
     }
 
     fn create_topic<D: DdsData>(
@@ -522,12 +621,7 @@ impl DomainParticipantInner {
 
 impl Drop for DomainParticipantInner {
     fn drop(&mut self) {
-        if let Some(handler) = self.ev_loop_handler.take() {
-            handler.join().unwrap();
-        }
-        if let Some(handler) = self.discovery_handler.take() {
-            handler.join().unwrap();
-        }
+        trace!("DomainParticipantInner droped");
     }
 }
 

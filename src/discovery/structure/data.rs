@@ -288,14 +288,8 @@ impl SDPBuiltinData {
     }
 
     pub fn topic_info(&self) -> Option<(&String, &String)> {
-        let name = match &self.topic_name {
-            Some(n) => n,
-            None => return None,
-        };
-        let data_type = match &self.type_name {
-            Some(d) => d,
-            None => return None,
-        };
+        let name = self.topic_name.as_ref()?;
+        let data_type = self.type_name.as_ref()?;
         Some((name, data_type))
     }
 
@@ -1016,7 +1010,7 @@ pub struct SPDPdiscoveredParticipantData {
     pub domain_id: u16,
     pub _domain_tag: String,
     pub protocol_version: ProtocolVersion,
-    #[key]
+    // #[key]
     pub guid: GUID, // Key
     pub vendor_id: VendorId,
     pub expects_inline_qos: bool,

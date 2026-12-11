@@ -1,4 +1,5 @@
 use crate::dds::{
+    key::KeyHash,
     qos::{
         policy::*, DataReaderQos, DataReaderQosBuilder, DataWriterQos, DataWriterQosBuilder,
         PublisherQos, SubscriberQos, TopicQos, TopicQosBuilder,
@@ -13,11 +14,14 @@ use crate::discovery::structure::data::{
 };
 use crate::message::submessage::element::{SerializedPayload, Timestamp};
 use crate::rtps::{reader::ReaderIngredients, writer::WriterIngredients};
-use crate::structure::{EntityId, GuidPrefix, TopicKind};
+use crate::structure::{EntityId, GuidPrefix, TopicKind, GUID};
 use alloc::collections::BTreeMap;
 use core::time::Duration as CoreDuration;
 use log::{debug, info, trace};
-use mio_extras::{channel as mio_channel, timer::Timer};
+use mio_extras::{
+    channel as mio_channel,
+    timer::{Timeout, Timer},
+};
 use mio_v06::{Events, Poll, PollOpt, Ready, Token};
 
 pub mod discovery_db;
@@ -56,11 +60,11 @@ pub struct BuiltinEndpointsIngredients {
     pub spdp_builtin_participant_writer_ing: WriterIngredients,
     // pub spdp_builtin_participant_reader_ing: ReaderIngredients,
     pub sedp_builtin_pub_writer_ing: WriterIngredients,
-    pub sedp_builtin_pub_reader_ing: ReaderIngredients,
+    pub sedp_builtin_pub_reader_ing: ReaderIngredients<SDPBuiltinData>,
     pub sedp_builtin_sub_writer_ing: WriterIngredients,
-    pub sedp_builtin_sub_reader_ing: ReaderIngredients,
+    pub sedp_builtin_sub_reader_ing: ReaderIngredients<SDPBuiltinData>,
     pub p2p_builtin_participant_msg_writer_ing: WriterIngredients,
-    pub p2p_builtin_participant_msg_reader_ing: ReaderIngredients,
+    pub p2p_builtin_participant_msg_reader_ing: ReaderIngredients<ParticipantMessageData>,
 }
 
 pub fn create_builtin_endpoints(
@@ -206,11 +210,23 @@ pub fn create_builtin_endpoints(
         spdp_builtin_participant_writer_ing,
         // spdp_builtin_participant_reader_ing,
         sedp_builtin_pub_writer_ing,
-        sedp_builtin_pub_reader_ing,
+        sedp_builtin_pub_reader_ing: sedp_builtin_pub_reader_ing
+            .as_any()
+            .downcast_ref::<ReaderIngredients<SDPBuiltinData>>()
+            .unwrap()
+            .clone(),
         sedp_builtin_sub_writer_ing,
-        sedp_builtin_sub_reader_ing,
+        sedp_builtin_sub_reader_ing: sedp_builtin_sub_reader_ing
+            .as_any()
+            .downcast_ref::<ReaderIngredients<SDPBuiltinData>>()
+            .unwrap()
+            .clone(),
         p2p_builtin_participant_msg_writer_ing,
-        p2p_builtin_participant_msg_reader_ing,
+        p2p_builtin_participant_msg_reader_ing: p2p_builtin_participant_msg_reader_ing
+            .as_any()
+            .downcast_ref::<ReaderIngredients<ParticipantMessageData>>()
+            .unwrap()
+            .clone(),
     };
     (be, be_ing)
 }
@@ -233,6 +249,8 @@ pub struct Discovery {
     publisher: Publisher,
     subscriber: Subscriber,
     self_spdp_data: SerializedPayload,
+    self_spdp_data_kh: Option<KeyHash>,
+    drop_entity_receiver: mio_channel::Receiver<GUID>,
     spdp_builtin_participant_writer: DataWriter<SPDPdiscoveredParticipantData>,
     // Since the processing of incoming SPDP message is fully handled within the MessageReceiver.
     // The SPDPbuiltinParticipantReader is no longer necessary.
@@ -244,12 +262,15 @@ pub struct Discovery {
     p2p_builtin_participant_msg_writer: DataWriter<ParticipantMessageData>,
     p2p_builtin_participant_msg_reader: DataReader<ParticipantMessageData>,
     spdp_send_timer: Timer<()>,
+    spdp_send_timer_timeout: Timeout,
     participant_liveliness_timer: Timer<()>,
+    participant_liveliness_timer_timeout: Timeout,
     local_writers_data: BTreeMap<EntityId, DiscoveredWriterData>,
     notify_new_writer_receiver: mio_channel::Receiver<(EntityId, DiscoveredWriterData)>,
     local_readers_data: BTreeMap<EntityId, DiscoveredReaderData>,
     notify_new_reader_receiver: mio_channel::Receiver<(EntityId, DiscoveredReaderData)>,
     participant_msg_cmd_reveiver: mio_channel::Receiver<ParticipantMessageCmd>,
+    event_loop_stop_sender: mio_channel::SyncSender<()>,
 }
 
 impl Discovery {
@@ -259,12 +280,23 @@ impl Discovery {
         builtin_endpoints: BuiltinEndpoints,
         discovery_db: DiscoveryDB,
         self_spdp_data: SerializedPayload,
+        self_spdp_data_kh: Option<KeyHash>,
+        drop_entity_receiver: mio_channel::Receiver<GUID>,
         discdb_update_sender: mio_channel::Sender<DiscoveryDBUpdateNotifier>,
         notify_new_writer_receiver: mio_channel::Receiver<(EntityId, DiscoveredWriterData)>,
         notify_new_reader_receiver: mio_channel::Receiver<(EntityId, DiscoveredReaderData)>,
         participant_msg_cmd_reveiver: mio_channel::Receiver<ParticipantMessageCmd>,
+        event_loop_stop_sender: mio_channel::SyncSender<()>,
     ) -> Self {
         let poll = Poll::new().unwrap();
+
+        poll.register(
+            &drop_entity_receiver,
+            DROP_ENTITY,
+            Ready::readable(),
+            PollOpt::edge(),
+        )
+        .expect("failed to register DataReader 'drop_entity_receiver' with poll");
 
         poll.register(
             &builtin_endpoints.p2p_builtin_participant_msg_reader,
@@ -275,7 +307,7 @@ impl Discovery {
         .expect("failed to register DataReader 'p2p_builtin_participant_msg_reader' with poll");
 
         let mut spdp_send_timer: Timer<()> = Timer::default();
-        spdp_send_timer.set_timeout(CoreDuration::new(3, 0), ());
+        let spdp_to = spdp_send_timer.set_timeout(CoreDuration::new(3, 0), ());
         poll.register(
             &spdp_send_timer,
             SPDP_SEND_TIMER,
@@ -284,7 +316,7 @@ impl Discovery {
         )
         .expect("failed to register timer 'spdp_send_timer' with poll");
         let mut participant_liveliness_timer: Timer<()> = Timer::default();
-        participant_liveliness_timer.set_timeout(CoreDuration::new(5, 0), ());
+        let pl_to = participant_liveliness_timer.set_timeout(CoreDuration::new(5, 0), ());
         poll.register(
             &participant_liveliness_timer,
             PARTICIPANT_LIVELINESS_TIMER,
@@ -321,6 +353,8 @@ impl Discovery {
             publisher: builtin_endpoints.publisher,
             subscriber: builtin_endpoints.subscriber,
             self_spdp_data,
+            self_spdp_data_kh,
+            drop_entity_receiver,
             spdp_builtin_participant_writer: builtin_endpoints.spdp_builtin_participant_writer,
             // spdp_builtin_participant_reader: builtin_endpoints.spdp_builtin_participant_reader,
             sedp_builtin_pub_writer: builtin_endpoints.sedp_builtin_pub_writer,
@@ -332,18 +366,21 @@ impl Discovery {
             p2p_builtin_participant_msg_reader: builtin_endpoints
                 .p2p_builtin_participant_msg_reader,
             spdp_send_timer,
+            spdp_send_timer_timeout: spdp_to,
             participant_liveliness_timer,
+            participant_liveliness_timer_timeout: pl_to,
             local_writers_data: BTreeMap::new(),
             notify_new_writer_receiver,
             local_readers_data: BTreeMap::new(),
             notify_new_reader_receiver,
             participant_msg_cmd_reveiver,
+            event_loop_stop_sender,
         }
     }
 
     pub fn discovery_loop(&mut self) {
         let mut events = Events::with_capacity(1024);
-        loop {
+        'disc_loop: loop {
             self.poll.poll(&mut events, None).unwrap();
             for event in events.iter() {
                 match TokenDec::decode(event.token()) {
@@ -351,8 +388,13 @@ impl Discovery {
                         SPDP_SEND_TIMER => {
                             trace!("fired SPDP_SEND_TIMER");
                             self.spdp_builtin_participant_writer
-                                .write_serialized_builtin_data(self.self_spdp_data.clone(), false);
-                            self.spdp_send_timer
+                                .write_serialized_builtin_data(
+                                    self.self_spdp_data.clone(),
+                                    self.self_spdp_data_kh,
+                                    false,
+                                );
+                            self.spdp_send_timer_timeout = self
+                                .spdp_send_timer
                                 .set_timeout(self.dp.get_config().participant_message_period, ());
                         }
                         PARTICIPANT_MESSAGE_CMD_RECEIVER => {
@@ -378,7 +420,8 @@ impl Discovery {
                                     );
                                 info!("Liveliness of Participant Lost\n\tParticipant: {}", l);
                             }
-                            self.participant_liveliness_timer
+                            self.participant_liveliness_timer_timeout = self
+                                .participant_liveliness_timer
                                 .set_timeout(next_duration, ());
                         }
                         DISC_WRITER_ADD => {
@@ -401,6 +444,41 @@ impl Discovery {
                                 );
                             }
                         }
+                        DROP_ENTITY => {
+                            while let Ok(guid) = self.drop_entity_receiver.try_recv() {
+                                if guid.entity_id.is_reader() {
+                                    if self.local_readers_data.remove(&guid.entity_id).is_some() {
+                                        debug!("drop Reader received\n\tReader: {} ", guid);
+                                        self.sedp_builtin_sub_writer.write_data_ud(guid);
+                                    } else {
+                                        debug!("drop Reader received, but already droped\n\tReader: {} ", guid);
+                                    }
+                                } else if guid.entity_id.is_writer() {
+                                    if self.local_writers_data.remove(&guid.entity_id).is_some() {
+                                        debug!("drop Writer received\n\tWriter: {} ", guid);
+                                        self.sedp_builtin_pub_writer.write_data_ud(guid);
+                                    } else {
+                                        debug!("drop Writer received, but already droped\n\tWriter: {} ", guid);
+                                    }
+                                } else if guid.entity_id == EntityId::PARTICIPANT {
+                                    debug!("drop Participant received\n\tParticipant: {} ", guid);
+                                    // stop SPDP_SEND_TIMER
+                                    self.spdp_send_timer
+                                        .cancel_timeout(&self.spdp_send_timer_timeout);
+                                    // stop PARTICIPANT_LIVELINESS_TIMER
+                                    self.participant_liveliness_timer
+                                        .cancel_timeout(&self.participant_liveliness_timer_timeout);
+                                    self.spdp_builtin_participant_writer.write_data_ud(guid);
+                                    self.event_loop_stop_sender
+                                        .send(())
+                                        .expect("failed send event_loop_stop_sender");
+                                    debug!("received Participant drop, Discovery stop");
+                                    break 'disc_loop;
+                                } else {
+                                    unreachable!();
+                                }
+                            }
+                        }
                         Token(n) => {
                             unimplemented!("@discovery: Token(0x{:02X}) is not implemented", n)
                         }
@@ -408,10 +486,13 @@ impl Discovery {
                     TokenDec::Entity(eid) => {
                         if eid.is_reader() {
                             unimplemented!();
-                        } else if eid.is_reader() {
+                        } else if eid.is_writer() {
                             unimplemented!();
                         } else {
-                            unreachable!();
+                            unreachable!(
+                                "poll on Discovery received unknown token, TokenDec::Entity({})",
+                                eid
+                            );
                         }
                     }
                 }

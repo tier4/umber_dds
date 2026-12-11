@@ -1,3 +1,4 @@
+use crate::dds::key::KeyHash;
 use crate::dds::qos::{
     policy::{LivelinessQosKind, Reliability},
     DataReaderQosBuilder,
@@ -8,12 +9,12 @@ use crate::discovery::{
     structure::data::{DiscoveredReaderData, DiscoveredWriterData},
     BuiltinEndpointsIngredients, DiscoveryDBUpdateNotifier,
 };
-use crate::rtps::cache::HCKey;
-use crate::rtps::reader::{Reader, ReaderIngredients, ReaderTimer};
+use crate::rtps::cache::{HCKey, InstanceHandle};
+use crate::rtps::reader::{ReaderIngredientsType, ReaderTimer, RtpsReader};
 use crate::rtps::writer::{Writer, WriterIngredients, WriterTimer};
 use crate::structure::{Duration, EntityId, GuidPrefix, RTPSEntity, GUID};
 use alloc::collections::BTreeMap;
-use alloc::rc::Rc;
+use alloc::sync::Arc;
 use bytes::BytesMut;
 use core::time::Duration as CoreDuration;
 use log::{error, info, trace};
@@ -41,22 +42,22 @@ pub struct EventLoop {
     // receive writer ingredients from publisher
     create_writer_receiver: mio_channel::Receiver<WriterIngredients>,
     // receive writer ingredients from subscriber
-    create_reader_receiver: mio_channel::Receiver<ReaderIngredients>,
+    create_reader_receiver: mio_channel::Receiver<Box<dyn ReaderIngredientsType>>,
     // notify new writer to discovery module
     notify_new_writer_sender: mio_channel::Sender<(EntityId, DiscoveredWriterData)>,
     // notify new reader to discovery module
     notify_new_reader_sender: mio_channel::Sender<(EntityId, DiscoveredReaderData)>,
     writers: BTreeMap<EntityId, Writer>,
-    readers: BTreeMap<EntityId, Reader>,
-    udp_sender: Rc<UdpSender>,
+    readers: BTreeMap<EntityId, Box<dyn RtpsReader>>,
+    udp_sender: Arc<UdpSender>,
     writer_hb_timer: Timer<EntityId>,
     reader_hb_timer: Timer<(EntityId, GUID)>, // (reader EntityId, writer GUID)
-    reader_deadline_timer: Timer<((EntityId, GUID), CoreDuration)>, // (reader EntityId, writer GUID)
-    reader_deadline_timeout: BTreeMap<(EntityId, GUID), Timeout>, // (reader EntityId, writer GUID)
-    reader_lifespan_timer: Timer<(EntityId, HCKey)>,              // (reader EntityId, writer GUID)
-    writer_nack_timer: Timer<(EntityId, GUID)>,                   // (writer EntityId, reader GUID)
-    writer_deadline_timer: Timer<(EntityId, CoreDuration)>,
-    writer_deadline_timeout: BTreeMap<EntityId, Timeout>,
+    reader_deadline_timer: Timer<((EntityId, InstanceHandle, GUID), CoreDuration)>, // (reader EntityId, InstanceHandle,  writer GUID)
+    reader_deadline_timeout: BTreeMap<(EntityId, InstanceHandle, GUID), Timeout>, // (reader EntityId, InstanceHandle, writer GUID)
+    reader_lifespan_timer: Timer<(EntityId, HCKey)>, // (reader EntityId, writer GUID)
+    writer_nack_timer: Timer<(EntityId, GUID)>,      // (writer EntityId, reader GUID)
+    writer_deadline_timer: Timer<(EntityId, InstanceHandle, CoreDuration)>,
+    writer_deadline_timeout: BTreeMap<(EntityId, InstanceHandle), Timeout>,
     wlp_timer_receiver: mio_channel::Receiver<EntityId>,
     wlp_timer: Timer<EntityId>,                //  reader EntityId
     wlp_timeouts: BTreeMap<EntityId, Timeout>, //  reader EntityId
@@ -66,6 +67,8 @@ pub struct EventLoop {
     // receive discovery_db update notification from Discovery
     discdb_update_receiver: mio_channel::Receiver<DiscoveryDBUpdateNotifier>,
     discovery_db: DiscoveryDB,
+    stop_ready: bool,
+    event_loop_stop_receiver: mio_channel::Receiver<()>,
 }
 
 impl EventLoop {
@@ -77,14 +80,16 @@ impl EventLoop {
         udp_sender: UdpSender,
         participant_guidprefix: GuidPrefix,
         create_writer_receiver: mio_channel::Receiver<WriterIngredients>,
-        create_reader_receiver: mio_channel::Receiver<ReaderIngredients>,
+        create_reader_receiver: mio_channel::Receiver<Box<dyn ReaderIngredientsType>>,
         notify_new_writer_sender: mio_channel::Sender<(EntityId, DiscoveredWriterData)>,
         notify_new_reader_sender: mio_channel::Sender<(EntityId, DiscoveredReaderData)>,
         discovery_db: DiscoveryDB,
         discdb_update_receiver: mio_channel::Receiver<DiscoveryDBUpdateNotifier>,
         spdp_data: SerializedPayload,
+        spdp_data_kh: Option<KeyHash>,
         builtin_endpoints_ingredients: BuiltinEndpointsIngredients,
-    ) -> EventLoop {
+        event_loop_stop_receiver: mio_channel::Receiver<()>,
+    ) -> Self {
         let poll = Poll::new().unwrap();
         for (token, lister) in &mut sockets {
             poll.register(lister, *token, Ready::readable(), PollOpt::edge())
@@ -196,12 +201,20 @@ impl EventLoop {
             PollOpt::edge(),
         )
         .expect("failed to register timer 'wlp_timer' with poll");
+        poll.register(
+            &event_loop_stop_receiver,
+            STOP_EVENT_LOOP,
+            Ready::readable(),
+            PollOpt::edge(),
+        )
+        .expect("failed to register timer 'event_loop_stop_receiver' with poll");
         let message_receiver = MessageReceiver::new(
             participant_guidprefix,
             domain_id,
             discovery_db.clone(),
             wlp_timer_sender,
             spdp_data,
+            spdp_data_kh,
         );
         let mut ev_loop = EventLoop {
             domain_id,
@@ -215,7 +228,7 @@ impl EventLoop {
             notify_new_reader_sender,
             writers: BTreeMap::new(),
             readers: BTreeMap::new(),
-            udp_sender: Rc::new(udp_sender),
+            udp_sender: Arc::new(udp_sender),
             writer_hb_timer,
             reader_hb_timer,
             reader_deadline_timer,
@@ -232,6 +245,8 @@ impl EventLoop {
             check_liveliness_timer_to: None,
             discdb_update_receiver,
             discovery_db,
+            stop_ready: false,
+            event_loop_stop_receiver,
         };
         ev_loop.register_builtin_endpoints(builtin_endpoints_ingredients);
         ev_loop
@@ -244,11 +259,17 @@ impl EventLoop {
         self.register_writer(builtin_endpoints_ingredients.spdp_builtin_participant_writer_ing);
         // self.register_reader(builtin_endpoints_ingredients.spdp_builtin_participant_reader_ing);
         self.register_writer(builtin_endpoints_ingredients.sedp_builtin_pub_writer_ing);
-        self.register_reader(builtin_endpoints_ingredients.sedp_builtin_pub_reader_ing);
+        self.register_reader(Box::new(
+            builtin_endpoints_ingredients.sedp_builtin_pub_reader_ing,
+        ));
         self.register_writer(builtin_endpoints_ingredients.sedp_builtin_sub_writer_ing);
-        self.register_reader(builtin_endpoints_ingredients.sedp_builtin_sub_reader_ing);
+        self.register_reader(Box::new(
+            builtin_endpoints_ingredients.sedp_builtin_sub_reader_ing,
+        ));
         self.register_writer(builtin_endpoints_ingredients.p2p_builtin_participant_msg_writer_ing);
-        self.register_reader(builtin_endpoints_ingredients.p2p_builtin_participant_msg_reader_ing);
+        self.register_reader(Box::new(
+            builtin_endpoints_ingredients.p2p_builtin_participant_msg_reader_ing,
+        ));
     }
 
     fn handle_set_reader_timer(&mut self, reader_timers: &[ReaderTimer]) {
@@ -270,10 +291,10 @@ impl EventLoop {
                         error!("not found Reader from EventLoop.readers which attempt to set heartbeat timer\n\tReader: {}", reader_entity_id);
                     }
                 }
-                ReaderTimer::Deadline(reader_entity_id, writer_guid, duration) => {
-                    if let Some(to) = self
-                        .reader_deadline_timeout
-                        .get(&(*reader_entity_id, *writer_guid))
+                ReaderTimer::Deadline(reader_entity_id, ih, writer_guid, duration) => {
+                    if let Some(to) =
+                        self.reader_deadline_timeout
+                            .get(&(*reader_entity_id, *ih, *writer_guid))
                     {
                         trace!(
                             "cancel Writer Deadline timer({:?})\n\tReader: {}\n\tWriter: {}",
@@ -289,15 +310,18 @@ impl EventLoop {
                         reader_entity_id,
                         writer_guid,
                     );
-                    let to = self
-                        .reader_deadline_timer
-                        .set_timeout(*duration, ((*reader_entity_id, *writer_guid), *duration));
+                    let to = self.reader_deadline_timer.set_timeout(
+                        *duration,
+                        ((*reader_entity_id, *ih, *writer_guid), *duration),
+                    );
                     self.reader_deadline_timeout
-                        .insert((*reader_entity_id, *writer_guid), to);
+                        .insert((*reader_entity_id, *ih, *writer_guid), to);
                 }
                 ReaderTimer::Lifespan(reader_entity_id, hc_key, ts, lifespan_duration) => {
                     let now = Timestamp::now().expect("failed get Timestamp::now");
-                    let duration = (*ts + *lifespan_duration) - now;
+                    let duration = (*ts + *lifespan_duration)
+                        .checked_duration_since(&now)
+                        .unwrap_or(CoreDuration::ZERO);
                     self.reader_lifespan_timer
                         .set_timeout(duration, (*reader_entity_id, *hc_key));
                     trace!(
@@ -329,8 +353,8 @@ impl EventLoop {
                         error!("not found Writer from EventLoop.writers which attempt to set nack response timer\n\tWriter: {}", writer_entity_id);
                     }
                 }
-                WriterTimer::Deadline(writer_entity_id, duration) => {
-                    if let Some(to) = self.writer_deadline_timeout.get(writer_entity_id) {
+                WriterTimer::Deadline(writer_entity_id, ih, duration) => {
+                    if let Some(to) = self.writer_deadline_timeout.get(&(*writer_entity_id, *ih)) {
                         trace!(
                             "cancel Writer Deadline timer({:?})\n\tWriter: {}",
                             duration,
@@ -345,8 +369,9 @@ impl EventLoop {
                     );
                     let to = self
                         .writer_deadline_timer
-                        .set_timeout(*duration, (*writer_entity_id, *duration));
-                    self.writer_deadline_timeout.insert(*writer_entity_id, to);
+                        .set_timeout(*duration, (*writer_entity_id, *ih, *duration));
+                    self.writer_deadline_timeout
+                        .insert((*writer_entity_id, *ih), to);
                 }
             }
         }
@@ -354,7 +379,7 @@ impl EventLoop {
 
     pub fn event_loop(mut self) {
         let mut events = Events::with_capacity(1024);
-        loop {
+        'ev_loop: loop {
             self.poll.poll(&mut events, None).unwrap();
             for event in events.iter() {
                 match TokenDec::decode(event.token()) {
@@ -414,7 +439,7 @@ impl EventLoop {
                             }
                         }
                         READER_DEADLINE_TIMER => {
-                            while let Some(((reid, wguid), duration)) =
+                            while let Some(((reid, ih, wguid), duration)) =
                                 self.reader_deadline_timer.poll()
                             {
                                 trace!(
@@ -423,16 +448,19 @@ impl EventLoop {
                                     wguid
                                 );
                                 if let Some(reader) = self.readers.get(&reid) {
-                                    reader.notify_reqested_deadline_missed(wguid);
-                                    trace!(
-                                        "set Reader Deadline timer({:?})\n\tReader: {}",
-                                        duration,
-                                        reid,
-                                    );
-                                    let to = self
-                                        .reader_deadline_timer
-                                        .set_timeout(duration, ((reid, wguid), duration));
-                                    self.reader_deadline_timeout.insert((reid, wguid), to);
+                                    // Checks the state of the instance represented by `ih`. If it is not alive, it stops the timer without triggering a `deadline_missed` notification.
+                                    if reader.is_matched_writer_instance_alive(wguid, ih) {
+                                        reader.notify_reqested_deadline_missed(wguid, ih);
+                                        trace!(
+                                            "set Reader Deadline timer({:?})\n\tReader: {}",
+                                            duration,
+                                            reid,
+                                        );
+                                        let to = self
+                                            .reader_deadline_timer
+                                            .set_timeout(duration, ((reid, ih, wguid), duration));
+                                        self.reader_deadline_timeout.insert((reid, ih, wguid), to);
+                                    }
                                 } else {
                                     unreachable!();
                                 }
@@ -457,19 +485,23 @@ impl EventLoop {
                             }
                         }
                         WRITER_DEADLINE_TIMER => {
-                            while let Some((eid, duration)) = self.writer_deadline_timer.poll() {
+                            while let Some((eid, ih, duration)) = self.writer_deadline_timer.poll()
+                            {
                                 trace!("fired Writer Deadline timer\n\tWriter: {}", eid);
                                 if let Some(writer) = self.writers.get(&eid) {
-                                    writer.notify_offered_deadline_missed();
-                                    trace!(
-                                        "set Writer Deadline timer({:?})\n\tWriter: {}",
-                                        duration,
-                                        eid,
-                                    );
-                                    let to = self
-                                        .writer_deadline_timer
-                                        .set_timeout(duration, (eid, duration));
-                                    self.writer_deadline_timeout.insert(eid, to);
+                                    // Checks the state of the instance represented by `ih`. If it is not alive, it stops the timer without triggering a `deadline_missed` notification.
+                                    if writer.is_instance_alive(ih) {
+                                        writer.notify_offered_deadline_missed();
+                                        trace!(
+                                            "set Writer Deadline timer({:?})\n\tWriter: {}",
+                                            duration,
+                                            eid,
+                                        );
+                                        let to = self
+                                            .writer_deadline_timer
+                                            .set_timeout(duration, (eid, ih, duration));
+                                        self.writer_deadline_timeout.insert((eid, ih), to);
+                                    }
                                 } else {
                                     unreachable!();
                                 }
@@ -482,15 +514,17 @@ impl EventLoop {
                                     reader.check_liveliness(&mut self.discovery_db);
                                     trace!(
                                         "checked liveliness of Reader\n\tReader: {}",
-                                        reader.entity_id()
+                                        reader.get_guid().entity_id
                                     );
                                     let time = reader.get_min_remote_writer_lease_duration();
-                                    let to = self.wlp_timer.set_timeout(time, reader.entity_id());
-                                    self.wlp_timeouts.insert(reader.entity_id(), to);
+                                    let to = self
+                                        .wlp_timer
+                                        .set_timeout(time, reader.get_guid().entity_id);
+                                    self.wlp_timeouts.insert(reader.get_guid().entity_id, to);
                                     trace!(
                                         "set Reader liveliness check timer({:?})\n\tReader: {}",
                                         time,
-                                        reader.entity_id()
+                                        reader.get_guid().entity_id
                                     );
                                 } else {
                                     error!("not found Reader from EventLoop.readers which fired check liveliness timer\n\tReader: {}", eid);
@@ -506,7 +540,7 @@ impl EventLoop {
                                 if let EndpointState::Live(ts) =
                                     self.discovery_db.read_local_writer(guid)
                                 {
-                                    let duration = now - ts;
+                                    let duration = now.checked_duration_since(&ts).unwrap();
                                     let liveliness = writer.get_qos().liveliness();
                                     if liveliness.kind != LivelinessQosKind::Automatic {
                                         trace!("assert_liveliness continue because not kind Automatic\n\tWriter: {}", guid);
@@ -549,7 +583,7 @@ impl EventLoop {
                                         w.check_liveliness();
                                     }
                                 }
-                                let duration = self.check_liveliness_timer_to.unwrap().0;
+                                let duration = self.check_liveliness_timer_to.as_ref().unwrap().0;
                                 let to = self.check_liveliness_timer.set_timeout(duration, wgs);
                                 self.check_liveliness_timer_to = Some((duration, to));
                                 trace!(
@@ -582,17 +616,43 @@ impl EventLoop {
                             while let Ok(reader_eid) = self.wlp_timer_receiver.try_recv() {
                                 if let Some(reader) = self.readers.get_mut(&reader_eid) {
                                     let min_ld = reader.get_min_remote_writer_lease_duration();
-                                    if let Some(to) = self.wlp_timeouts.get_mut(&reader.entity_id())
+                                    if let Some(to) =
+                                        self.wlp_timeouts.get_mut(&reader.get_guid().entity_id)
                                     {
                                         self.wlp_timer.cancel_timeout(to);
                                         reader.check_liveliness(&mut self.discovery_db);
                                     }
-                                    let timeout =
-                                        self.wlp_timer.set_timeout(min_ld, reader.entity_id());
-                                    self.wlp_timeouts.insert(reader.entity_id(), timeout);
+                                    let timeout = self
+                                        .wlp_timer
+                                        .set_timeout(min_ld, reader.get_guid().entity_id);
+                                    self.wlp_timeouts
+                                        .insert(reader.get_guid().entity_id, timeout);
                                 } else {
                                     error!("not found Reader which attempt to set WriterLivelinessTimer\n\tReader: {}", reader_eid);
                                 }
+                            }
+                        }
+                        STOP_EVENT_LOOP => {
+                            // The `EventLoop` waits for two `event_loop_stop` signals (from both `Participant` and `Discovery`)
+                            // before terminating.
+                            //
+                            // During shutdown, the `Participant` simultaneously signals the `EventLoop` to stop and instructs
+                            // `Discovery` to send a final `DATA(p[UD])` message. `Discovery` then instructs the `DataWriter`
+                            // to send this message to the `Writer` (on the EventLoop thread) via a channel.
+                            //
+                            // Waiting for both signals ensures the `EventLoop` stays alive long enough to process this final
+                            // message. If it stopped after the first signal, the channel would close prematurely, causing a
+                            // panic when the `DataWriter` attempts to send the data.
+                            if let Ok(()) = self.event_loop_stop_receiver.try_recv() {
+                                if self.stop_ready {
+                                    break 'ev_loop;
+                                } else {
+                                    self.stop_ready = true;
+                                }
+                            } else {
+                                unreachable!(
+                                    "fire STOP_EVENT_LOOP but event_loop_stop_receiver is empty"
+                                );
                             }
                         }
                         Token(n) => error!("@event_loop: Token(0x{:02X}) is not implemented", n),
@@ -726,22 +786,23 @@ impl EventLoop {
         );
         self.writers.insert(writer.entity_id(), writer);
     }
-    fn register_reader(&mut self, reader_ing: ReaderIngredients) {
-        let reader = Reader::new(reader_ing, self.udp_sender.clone());
-        if reader.entity_id() != EntityId::SPDP_BUILTIN_PARTICIPANT_DETECTOR
-            && reader.entity_id() != EntityId::SEDP_BUILTIN_PUBLICATIONS_DETECTOR
-            && reader.entity_id() != EntityId::SEDP_BUILTIN_SUBSCRIPTIONS_DETECTOR
-            && reader.entity_id() != EntityId::P2P_BUILTIN_PARTICIPANT_MESSAGE_READER
+    fn register_reader(&mut self, reader_ing: Box<dyn ReaderIngredientsType>) {
+        let reader = reader_ing.gen_new_reader(self.udp_sender.clone());
+        let reader_entity_id = reader.get_guid().entity_id;
+        if reader_entity_id != EntityId::SPDP_BUILTIN_PARTICIPANT_DETECTOR
+            && reader_entity_id != EntityId::SEDP_BUILTIN_PUBLICATIONS_DETECTOR
+            && reader_entity_id != EntityId::SEDP_BUILTIN_SUBSCRIPTIONS_DETECTOR
+            && reader_entity_id != EntityId::P2P_BUILTIN_PARTICIPANT_MESSAGE_READER
         {
             self.notify_new_reader_sender
-                .send((reader.entity_id(), reader.sedp_data()))
+                .send((reader_entity_id, reader.sedp_data()))
                 .expect("failed to send data via channle 'notify_new_reader_sender'");
         }
         trace!(
             "new Reader added to writers\n\tWriter: {}",
-            reader.entity_id(),
+            reader_entity_id,
         );
-        self.readers.insert(reader.entity_id(), reader);
+        self.readers.insert(reader_entity_id, reader);
     }
 
     fn receiv_packet(udp_sock: &UdpSocket) -> Vec<UdpMessage> {
@@ -788,11 +849,11 @@ impl EventLoop {
     }
 
     fn remove_discoverd_participant(&mut self, participant_guidp: GuidPrefix) {
-        for (_eid, r) in self.readers.iter_mut() {
-            r.delete_writer_proxy(participant_guidp);
+        for r in self.readers.values_mut() {
+            r.delete_writer_proxy_with_prefix(participant_guidp);
         }
-        for (_eid, w) in self.writers.iter_mut() {
-            w.delete_reader_proxy(participant_guidp);
+        for w in self.writers.values_mut() {
+            w.delete_reader_proxy_with_prefix(participant_guidp);
         }
     }
 }

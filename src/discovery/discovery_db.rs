@@ -45,6 +45,12 @@ impl DiscoveryDB {
         inner.write_participant(guid_prefix, timestamp, data)
     }
 
+    pub fn remove_participant(&mut self, guid_prefix: GuidPrefix) -> bool {
+        let mut node = MCSNode::new();
+        let mut inner = self.inner.lock(&mut node);
+        inner.remove_participant(guid_prefix)
+    }
+
     pub fn check_participant_liveliness(
         &mut self,
         timestamp: Timestamp,
@@ -197,6 +203,10 @@ impl DiscoveryDBInner {
         }
     }
 
+    fn remove_participant(&mut self, guid_prefix: GuidPrefix) -> bool {
+        self.participant_data.remove(&guid_prefix).is_some()
+    }
+
     pub fn check_participant_liveliness(
         &mut self,
         timestamp: Timestamp,
@@ -206,7 +216,7 @@ impl DiscoveryDBInner {
         let mut lost = Vec::new();
         for (prefix, (es, data)) in &mut self.participant_data {
             if let EndpointState::Live(ts) = es {
-                if timestamp - *ts > data.lease_duration.into() {
+                if timestamp.checked_duration_since(ts).unwrap() > data.lease_duration.into() {
                     lost.push(*prefix);
                 } else {
                     next_duration = data.lease_duration.half().into();

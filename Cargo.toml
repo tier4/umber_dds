@@ -24,7 +24,6 @@ enumflags2 = { version = "0.7.7", default-features = false, features = [
     "serde",
 ] }
 mio_v06 = { package = "mio", version = "0.6.23" }
-mio_v08 = { package = "mio", version = "0.8.11", features = ["os-poll", "net"] }
 mio-extras = "2.0.6"
 rand = { version = "0.8", default-features = false, features = ["small_rng"] }
 socket2 = "0.5"
@@ -37,14 +36,24 @@ chrono = { version = "0.4", optional = true }
 thiserror = "1.0"
 awkernel_sync = { git = "https://github.com/tier4/awkernel_sync.git" }
 md5 = { version = "0.7.0", default-features = false }
+bimap = { version = "0.6", default-features = false }
 
 [dev-dependencies]
 clap = { version = "4.5", features = ["derive"] }
 clap_derive = "4.5"
 log4rs = "1.3.0"
+ctrlc = "3.5.2"
 
 [features]
 default = ["std"]
 std = ["dep:chrono", "awkernel_sync/std"]
 awkernel_x86 = ["awkernel_sync/x86"]
 awkernel_aarch64 = ["awkernel_sync/aarch64"]
+
+[[example]]
+name = "fleet_tracking_demo_pub"
+path = "examples/fleet_tracking_demo/fleet_tracking_demo_pub/main.rs"
+
+[[example]]
+name = "fleet_tracking_demo_sub"
+path = "examples/fleet_tracking_demo/fleet_tracking_demo_sub/main.rs"

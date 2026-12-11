@@ -1,3 +1,4 @@
+use crate::dds::key::KeyHash;
 use crate::dds::qos::{
     policy::{Durability, History, HistoryQosKind, LivelinessQosKind, Reliability},
     DataReaderQosBuilder, DataWriterQosBuilder,
@@ -15,24 +16,24 @@ use crate::message::{
     *,
 };
 use crate::net_util::*;
-use crate::rtps::cache::{HistoryCache, HistoryCacheType};
+use crate::rtps::cache::{HistoryCache, HistoryCacheType, PayloadKind};
 use crate::rtps::{
-    cache::{CacheChange, ChangeKind, InstantHandle},
-    reader::{Reader, ReaderTimer},
+    cache::{CacheChangeIng, ChangeKind, DataMsgKind},
+    reader::{ReaderTimer, RtpsReader},
     writer::{Writer, WriterTimer},
 };
-use crate::structure::{EntityId, GuidPrefix, VendorId, GUID};
+use crate::structure::{EntityId, GuidPrefix, ParameterId, VendorId, GUID};
 use alloc::collections::BTreeMap;
 use alloc::fmt;
 use alloc::sync::Arc;
 use awkernel_sync::rwlock::RwLock;
-use log::{error, info, trace, warn};
+use log::{debug, error, info, trace, warn};
 use mio_extras::channel as mio_channel;
 use speedy::Endianness;
 use std::error;
 
 #[derive(Debug, Clone)]
-enum MessageError {
+pub enum MessageError {
     Error(String),
     Warn(String),
 }
@@ -52,6 +53,80 @@ impl error::Error for MessageError {
     }
 }
 
+pub struct DataKey {
+    pub participant_guid: Option<GUID>,
+    pub endpoint_guid: Option<GUID>,
+}
+impl DataKey {
+    pub fn empty() -> Self {
+        Self {
+            participant_guid: None,
+            endpoint_guid: None,
+        }
+    }
+    pub fn from_parameter_list(param_list: &ParameterList) -> Result<Self, MessageError> {
+        let mut participant_guid = None;
+        let mut endpoint_guid = None;
+        for parameter in &param_list.parameters {
+            match parameter.parameter_id {
+                ParameterId::PID_PARTICIPANT_GUID => {
+                    participant_guid = Some(
+                        GUID::read_from_buffer_with_ctx(Endianness::LittleEndian, &parameter.value)
+                            .map_err(|e| {
+                                MessageError::Error(format!(
+                                    "failed deserialize GUID in serializedKey: {}",
+                                    e
+                                ))
+                            })?,
+                    );
+                }
+                ParameterId::PID_ENDPOINT_GUID => {
+                    endpoint_guid = Some(
+                        GUID::read_from_buffer_with_ctx(Endianness::LittleEndian, &parameter.value)
+                            .map_err(|e| {
+                                MessageError::Error(format!(
+                                    "failed deserialize GUID in serializedKey: {}",
+                                    e
+                                ))
+                            })?,
+                    );
+                }
+                ParameterId::PID_SENTINEL => {
+                    break;
+                }
+                _ => {
+                    warn!(
+                                "received DATA with serializedKey. It include unsupported parameter: pid: 0x{:04x}, parameter: {:?}",
+                                parameter.parameter_id.value, parameter.value
+                            );
+                }
+            }
+        }
+        Ok(Self {
+            participant_guid,
+            endpoint_guid,
+        })
+    }
+}
+
+impl<C: speedy::Context> speedy::Writable<C> for DataKey {
+    fn write_to<T: ?Sized + speedy::Writer<C>>(&self, writer: &mut T) -> Result<(), C::Error> {
+        if let Some(participant_guid) = self.participant_guid {
+            writer.write_u16(ParameterId::PID_PARTICIPANT_GUID.value)?;
+            writer.write_u16(16)?;
+            writer.write_value(&participant_guid)?;
+        }
+        if let Some(endpoint_guid) = self.endpoint_guid {
+            writer.write_u16(ParameterId::PID_ENDPOINT_GUID.value)?;
+            writer.write_u16(16)?;
+            writer.write_value(&endpoint_guid)?;
+        }
+        writer.write_u16(ParameterId::PID_SENTINEL.value)?;
+        writer.write_u16(0)?; // padding
+        Ok(())
+    }
+}
+
 pub struct MessageReceiver {
     domain_id: u16,
     own_guid_prefix: GuidPrefix,
@@ -65,6 +140,7 @@ pub struct MessageReceiver {
     have_timestamp: bool,
     timestamp: Timestamp,
     spdp_data: SerializedPayload,
+    spdp_data_kh: Option<KeyHash>,
     disc_db: DiscoveryDB,
 }
 
@@ -75,6 +151,7 @@ impl MessageReceiver {
         disc_db: DiscoveryDB,
         wlp_timer_sender: mio_channel::Sender<EntityId>,
         spdp_data: SerializedPayload,
+        spdp_data_kh: Option<KeyHash>,
     ) -> MessageReceiver {
         Self {
             own_guid_prefix: participant_guidprefix,
@@ -89,6 +166,7 @@ impl MessageReceiver {
             have_timestamp: false,
             timestamp: Timestamp::TIME_INVALID,
             spdp_data,
+            spdp_data_kh,
             disc_db,
         }
     }
@@ -108,7 +186,7 @@ impl MessageReceiver {
         &mut self,
         messages: Vec<UdpMessage>,
         writers: &mut BTreeMap<EntityId, Writer>,
-        readers: &mut BTreeMap<EntityId, Reader>,
+        readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
     ) -> Option<Vec<ReaderTimer>> {
         let mut rtv = Vec::new();
         for message in messages {
@@ -159,7 +237,7 @@ impl MessageReceiver {
         &mut self,
         rtps_msg: Message,
         writers: &mut BTreeMap<EntityId, Writer>,
-        readers: &mut BTreeMap<EntityId, Reader>,
+        readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
     ) -> Option<Vec<ReaderTimer>> {
         self.reset();
         self.dest_guid_prefix = self.own_guid_prefix;
@@ -208,7 +286,7 @@ impl MessageReceiver {
         &mut self,
         entity_subm: EntitySubmessage,
         writers: &mut BTreeMap<EntityId, Writer>,
-        readers: &mut BTreeMap<EntityId, Reader>,
+        readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
     ) -> Result<Option<Vec<ReaderTimer>>, MessageError> {
         match entity_subm {
             EntitySubmessage::AckNack(acknack, flags) => self
@@ -342,7 +420,7 @@ impl MessageReceiver {
         &mut self,
         data: Data,
         flag: BitFlags<DataFlag>,
-        readers: &mut BTreeMap<EntityId, Reader>,
+        readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
         writers: &mut BTreeMap<EntityId, Writer>,
     ) -> Result<Option<Vec<ReaderTimer>>, MessageError> {
         // rtps 2.3 spec 8.3.7.2 Data
@@ -367,64 +445,225 @@ impl MessageReceiver {
             return Err(MessageError::Warn("Invalid Data Submessage".to_string()));
         }
 
+        // rtps 2.3 spec, 8.3.7.2.5 Logical Interpretation
+        let writer_guid = GUID::new(self.source_guid_prefix, data.writer_id);
+        let _reader_guid = GUID::new(self.dest_guid_prefix, data.reader_id);
+
         // TODO: check inlineQos is valid
-        if flag.contains(DataFlag::Data) && !flag.contains(DataFlag::Key) {
-            // he serializedPayload element is interpreted as the value of the dtat-object
+
+        if flag.contains(DataFlag::Data) && flag.contains(DataFlag::Key) {
+            // RTPS v2.5 spec, 9.4.5.4.1 Flags in the Submessage Header
+            // + D=1 and K=1 is an invalid combination in this version of the protocol
+            return Err(MessageError::Error(
+                "invalied DATA submessage: Key flag and Data flag is set.".to_string(),
+            ));
         }
-        if flag.contains(DataFlag::Key) && !flag.contains(DataFlag::Data) {
+
+        let data_key = if flag.contains(DataFlag::Key) && !flag.contains(DataFlag::Data) {
             // the serializedPayload element is interpreted as the value of the key that identifies the registered instance of the data-object.
-        }
+            let sp = &data
+                .serialized_payload
+                .as_ref()
+                .ok_or(MessageError::Error("invalied DATA submessage: Key flag is set and Data flag not set but no serializedPayload".to_string()))?;
+            let endiannes = match sp.representation_identifier {
+                RepresentationIdentifier::PL_CDR_BE => Endianness::BigEndian,
+                RepresentationIdentifier::PL_CDR_LE => Endianness::LittleEndian,
+                rep_id => {
+                    return Err(MessageError::Error(format!(
+                    "invalied DATA submessage: Key flag is set and Data flag is not set. expect RepresentationIdentifier::PL_CDR* but {:?}",
+                    rep_id,
+                )))
+                }
+            };
+            let param_list =
+                ParameterList::read_from_buffer_with_ctx(endiannes, &sp.value.slice(..)).map_err(
+                    |e| {
+                        MessageError::Error(format!(
+                            "invalied DATA submessage: failed deserialize serializedKey: {}",
+                            e
+                        ))
+                    },
+                )?;
+            DataKey::from_parameter_list(&param_list)?
+        } else {
+            DataKey::empty()
+        };
+        let inline_qos: Option<InlineQos>;
         if flag.contains(DataFlag::InlineQos) {
             // the inlineQos element contains QoS values that override those of the RTPS Writer and should
             // be used to process the update. For a complete list of possible in-line QoS parameters, see Table 8.80.
-            return Err(MessageError::Warn(
-                "received DATA with inlineQos, Umber DDS dosen't support inlineQos yet".to_string(),
-            ));
+            if let Some(param_list) = &data.inline_qos {
+                inline_qos = Some(InlineQos::from_parameter_list(param_list)?);
+            } else {
+                return Err(MessageError::Error(
+                    "received DATA with InlineQosFlag is set but not contains inlineQos"
+                        .to_string(),
+                ));
+            }
+        } else {
+            inline_qos = None;
         }
+
+        // Fast DDS 3.6.2:
+        // DATA(w/r[UD]): inlineQos: PID_STATUS_INFO, PID_KEY_HASH(GUID)
+        // DATA([_D]): inlineQos: PID_STATUS_INFO, PID_KEY_HASH(KeyHash)
+        // Cyclone DDS 11.0.1:
+        // DATA(p[UD]): inlineQos: PID_STATUS_INFO, serializedKey: PARTICIPANT_GUID
+        // DATA(w/r[UD]): inlineQos: PID_STATUS_INFO, serializedKey: ENDPOINT_GUID
+
         if flag.contains(DataFlag::NonStandardPayload) {
             // the serializedPayload element is not formatted according to Section 10.
             // This flag is informational. It indicates that the SerializedPayload has been transformed as described in another specification
             // For example, this flag should be set when the SerializedPayload is transformed as described in the DDS-Security specification
         }
 
-        // rtps 2.3 spec, 8.3.7.2.5 Logical Interpretation
-        let writer_guid = GUID::new(self.source_guid_prefix, data.writer_id);
-        let _reader_guid = GUID::new(self.dest_guid_prefix, data.reader_id);
+        if flag.contains(DataFlag::Data) && !flag.contains(DataFlag::Key) {
+            // the serializedPayload element is interpreted as the value of the dtat-object
+            if data.serialized_payload.is_none() {
+                return Err(MessageError::Error(
+                    "received DATA with DataFlag is set but not contains serializedPayload"
+                        .to_string(),
+                ));
+            }
+        }
+
+        let key_hash = inline_qos.unwrap_or(InlineQos::empty()).key_hash;
 
         let ts = Timestamp::now().expect("failed to get Timestamp::now()");
-        let change = CacheChange::new(
+        let payload_kind = if flag.contains(DataFlag::Data) && !flag.contains(DataFlag::Key) {
+            PayloadKind::Data
+        } else if !flag.contains(DataFlag::Data) && flag.contains(DataFlag::Key) {
+            PayloadKind::Key
+        } else {
+            PayloadKind::Empty
+        };
+        let data_msg_kind = match payload_kind {
+            PayloadKind::Data => {
+                if flag.contains(DataFlag::InlineQos) {
+                    if inline_qos
+                        .expect(
+                            "broken Data Message: InlineQos Flag is set, but not found inlineQos",
+                        )
+                        .status_info
+                        .is_some()
+                    {
+                        DataMsgKind::DataStateUpdate
+                    } else {
+                        DataMsgKind::Data
+                    }
+                } else {
+                    DataMsgKind::Data
+                }
+            }
+            PayloadKind::Key => {
+                if flag.contains(DataFlag::InlineQos) {
+                    if inline_qos
+                        .expect(
+                            "broken Data Message: InlineQos Flag is set, but not found inlineQos",
+                        )
+                        .status_info
+                        .is_some()
+                    {
+                        DataMsgKind::StateUpdate
+                    } else {
+                        return Err(MessageError::Warn(
+                            "unsupported DATA submessage: Key, InlineQos(not contains STATUS_INFO) flag is set and Data flag is not set."
+                                .to_string(),
+                        ));
+                    }
+                } else {
+                    return Err(MessageError::Warn(
+                        "unsupported DATA submessage: Key flag is set and Data, InlineQos flag is not set."
+                            .to_string(),
+                    ));
+                }
+            }
+            PayloadKind::Empty => {
+                if flag.contains(DataFlag::InlineQos) {
+                    if inline_qos
+                        .expect(
+                            "broken Data Message: InlineQos Flag is set, but not found inlineQos",
+                        )
+                        .status_info
+                        .is_some()
+                    {
+                        DataMsgKind::StateUpdate
+                    } else {
+                        return Err(MessageError::Warn(
+                            "unsupported DATA submessage: InlineQos(not contains STATUS_INFO) flag is set and Data, Key flag is not set."
+                                .to_string(),
+                        ));
+                    }
+                } else {
+                    return Err(MessageError::Error(
+                        "invalied DATA submessage: Data, Key, InlineQos flag is not set."
+                            .to_string(),
+                    ));
+                }
+            }
+        };
+        let change = CacheChangeIng::new(
             ChangeKind::Alive,
             writer_guid,
             data.writer_sn,
             ts,
             data.serialized_payload.clone(),
-            InstantHandle {}, // TODO
+            payload_kind,
+            inline_qos,
+            key_hash,
         );
 
         if data.writer_id == EntityId::SPDP_BUILTIN_PARTICIPANT_ANNOUNCER
             || data.reader_id == EntityId::SPDP_BUILTIN_PARTICIPANT_DETECTOR
         {
             // if msg is for SPDP
-            self.handle_spdp_data(data, change, writers, readers)?;
+            self.handle_spdp_data(
+                data,
+                flag.contains(DataFlag::Data),
+                change,
+                inline_qos.unwrap_or(InlineQos::empty()),
+                data_key,
+                writers,
+                readers,
+            )?;
         } else if data.writer_id == EntityId::SEDP_BUILTIN_PUBLICATIONS_ANNOUNCER
             || data.reader_id == EntityId::SEDP_BUILTIN_PUBLICATIONS_DETECTOR
         {
             // if msg is for SEDP(w)
-            self.handle_sedp_w_data(data, change, ts, readers)?;
+            self.handle_sedp_w_data(
+                data,
+                flag.contains(DataFlag::Data),
+                change,
+                ts,
+                inline_qos.unwrap_or(InlineQos::empty()),
+                data_key,
+                data_msg_kind,
+                readers,
+            )?;
         } else if data.writer_id == EntityId::SEDP_BUILTIN_SUBSCRIPTIONS_ANNOUNCER
             || data.reader_id == EntityId::SEDP_BUILTIN_SUBSCRIPTIONS_DETECTOR
         {
             // if msg is for SEDP(r)
-            self.handle_sedp_r_data(data, change, writers, readers)?;
+            self.handle_sedp_r_data(
+                data,
+                flag.contains(DataFlag::Data),
+                change,
+                inline_qos.unwrap_or(InlineQos::empty()),
+                data_key,
+                data_msg_kind,
+                writers,
+                readers,
+            )?;
         } else if data.writer_id == EntityId::P2P_BUILTIN_PARTICIPANT_MESSAGE_WRITER
             || data.reader_id == EntityId::P2P_BUILTIN_PARTICIPANT_MESSAGE_READER
         {
             // if ParticipantMessage
-            self.handle_participant_message(data, change, ts, readers)?;
+            self.handle_participant_message(data, change, ts, data_msg_kind, readers)?;
         } else if data.reader_id == EntityId::UNKNOW {
             for reader in readers.values_mut() {
                 if reader.is_contain_writer(writer_guid) {
-                    if let Some(mut rt) = reader.add_change(self.source_guid_prefix, change.clone())
+                    if let Some(mut rt) =
+                        reader.add_change(self.source_guid_prefix, change.clone(), data_msg_kind)
                     {
                         rtv.append(&mut rt);
                     };
@@ -439,7 +678,9 @@ impl MessageReceiver {
             match readers.get_mut(&data.reader_id) {
                 Some(r) => {
                     if r.is_contain_writer(writer_guid) {
-                        if let Some(mut rt) = r.add_change(self.source_guid_prefix, change) {
+                        if let Some(mut rt) =
+                            r.add_change(self.source_guid_prefix, change, data_msg_kind)
+                        {
                             rtv.append(&mut rt);
                         };
                         self.disc_db.write_remote_writer(
@@ -470,7 +711,7 @@ impl MessageReceiver {
         guid_prefix: GuidPrefix,
         spdp_data: SPDPdiscoveredParticipantData,
         writers: &mut BTreeMap<EntityId, Writer>,
-        readers: &mut BTreeMap<EntityId, Reader>,
+        readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
     ) {
         trace!("handle_participant_discovery: {}", guid_prefix);
         trace!("spdp_data: {:?}", spdp_data);
@@ -661,13 +902,60 @@ impl MessageReceiver {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn handle_spdp_data(
         &mut self,
         data: Data,
-        _change: CacheChange,
+        have_data: bool,
+        _change: CacheChangeIng,
+        inline_qos: InlineQos,
+        data_key: DataKey,
         writers: &mut BTreeMap<EntityId, Writer>,
-        readers: &mut BTreeMap<EntityId, Reader>,
+        readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
     ) -> Result<(), MessageError> {
+        if let Some(status_info) = inline_qos.status_info {
+            if status_info.contains(StatusInfoFlag::Disposed)
+                && status_info.contains(StatusInfoFlag::Unregistered)
+            {
+                let target_guid = if let Some(pg) = data_key.participant_guid {
+                    pg
+                } else {
+                    if let Some(kh) = inline_qos.key_hash {
+                        GUID::from_bits(kh.to_bits())
+                    } else {
+                        warn!("DATA(p[UD]) received, but target GUID is not specified");
+                        return Ok(());
+                    }
+                };
+                let removed = self.disc_db.remove_participant(target_guid.guid_prefix);
+                if removed {
+                    debug!("DATA(p[UD]) received, remove target Participant");
+                    let mut found = false;
+                    for r in readers.values_mut() {
+                        found = true;
+                        r.delete_writer_proxy_with_prefix(target_guid.guid_prefix)
+                    }
+                    for w in writers.values_mut() {
+                        found = true;
+                        w.delete_reader_proxy_with_prefix(target_guid.guid_prefix)
+                    }
+                    if !found {
+                        warn!(
+                            "DATA(p[UD]) received, but not found builtin_endpoint of its Participant. GUID: {}",
+                            target_guid
+                        );
+                    }
+                } else {
+                    warn!(
+                        "DATA(p[UD]) received, but not found Participant. GUID: {}",
+                        target_guid
+                    );
+                }
+            }
+        }
+        if !have_data {
+            return Ok(());
+        }
         let mut deserialized = if let Some(sp) = data.serialized_payload.as_ref() {
             let bytes = sp.to_bytes();
             let encapsulation_kind = RepresentationIdentifier::new([bytes[0], bytes[1]]);
@@ -734,7 +1022,11 @@ impl MessageReceiver {
             // spdp from unknown Participant
             match writers.get_mut(&EntityId::SPDP_BUILTIN_PARTICIPANT_ANNOUNCER) {
                 Some(w) => {
-                    w.send_builtin_data_for_loc(self.spdp_data.clone(), locators);
+                    w.send_builtin_data_for_loc(
+                        self.spdp_data.clone(),
+                        self.spdp_data_kh,
+                        locators,
+                    );
                 }
                 None => {
                     error!("not found spdp_builtin_participant_writer");
@@ -761,13 +1053,54 @@ impl MessageReceiver {
         */
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     fn handle_sedp_w_data(
         &mut self,
         data: Data,
-        change: CacheChange,
+        have_data: bool,
+        change: CacheChangeIng,
         ts: Timestamp,
-        readers: &mut BTreeMap<EntityId, Reader>,
+        inline_qos: InlineQos,
+        data_key: DataKey,
+        data_msg_kind: DataMsgKind,
+        readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
     ) -> Result<(), MessageError> {
+        if let Some(status_info) = inline_qos.status_info {
+            if status_info.contains(StatusInfoFlag::Disposed)
+                && status_info.contains(StatusInfoFlag::Unregistered)
+            {
+                let target_guid = if let Some(eg) = data_key.endpoint_guid {
+                    eg
+                } else {
+                    if let Some(kh) = inline_qos.key_hash {
+                        GUID::from_bits(kh.to_bits())
+                    } else {
+                        warn!("DATA(w[UD]) received, but target GUID is not specified");
+                        return Ok(());
+                    }
+                };
+                self.disc_db.update_remote_writer_state(
+                    target_guid,
+                    crate::discovery::discovery_db::EndpointState::LivelinessLost,
+                );
+                let mut found = false;
+                for reader in readers.values_mut() {
+                    if reader.is_contain_writer(target_guid) {
+                        found = true;
+                        reader.delete_writer_proxy(target_guid);
+                    }
+                }
+                if !found {
+                    warn!(
+                        "DATA(w[UD]) received, not found reader which matches target writer. GUID: {}",
+                        target_guid
+                    );
+                }
+            }
+        }
+        if !have_data {
+            return Ok(());
+        }
         let mut deserialized = if let Some(sp) = data.serialized_payload.as_ref() {
             let bytes = sp.to_bytes();
             let encapsulation_kind = RepresentationIdentifier::new([bytes[0], bytes[1]]);
@@ -795,7 +1128,8 @@ impl MessageReceiver {
             }
         } else {
             return Err(MessageError::Warn(
-                "received sedp message without serializedPayload".to_string(),
+                "received sedp message which set data flag but without serializedPayload"
+                    .to_string(),
             ));
         };
         let writer_proxy = if let Some(participant_data) =
@@ -868,7 +1202,9 @@ impl MessageReceiver {
             }
         }
         match readers.get_mut(&EntityId::SEDP_BUILTIN_PUBLICATIONS_DETECTOR) {
-            Some(r) => r.add_change(self.source_guid_prefix, change),
+            Some(r) => {
+                r.add_change(self.source_guid_prefix, change, data_msg_kind);
+            }
             None => {
                 return Err(MessageError::Error(
                     "not find sedp_builtin_publication_reader".to_string(),
@@ -877,13 +1213,50 @@ impl MessageReceiver {
         };
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     fn handle_sedp_r_data(
-        &self,
+        &mut self,
         data: Data,
-        change: CacheChange,
+        have_data: bool,
+        change: CacheChangeIng,
+        inline_qos: InlineQos,
+        data_key: DataKey,
+        data_msg_kind: DataMsgKind,
         writers: &mut BTreeMap<EntityId, Writer>,
-        readers: &mut BTreeMap<EntityId, Reader>,
+        readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
     ) -> Result<(), MessageError> {
+        if let Some(status_info) = inline_qos.status_info {
+            if status_info.contains(StatusInfoFlag::Disposed)
+                && status_info.contains(StatusInfoFlag::Unregistered)
+            {
+                let target_guid = if let Some(eg) = data_key.endpoint_guid {
+                    eg
+                } else {
+                    if let Some(kh) = inline_qos.key_hash {
+                        GUID::from_bits(kh.to_bits())
+                    } else {
+                        warn!("DATA(r[UD]) received, but target GUID is not specified");
+                        return Ok(());
+                    }
+                };
+                let mut found = false;
+                for writer in writers.values_mut() {
+                    if writer.is_contain_reader(target_guid) {
+                        found = true;
+                        writer.delete_reader_proxy(target_guid);
+                    }
+                }
+                if !found {
+                    warn!(
+                        "DATA(r[UD]) received, not found writer which matches target reader. GUID: {}",
+                        target_guid
+                    );
+                }
+            }
+        }
+        if !have_data {
+            return Ok(());
+        }
         let mut deserialized = if let Some(sp) = data.serialized_payload.as_ref() {
             let bytes = sp.to_bytes();
             let encapsulation_kind = RepresentationIdentifier::new([bytes[0], bytes[1]]);
@@ -911,7 +1284,8 @@ impl MessageReceiver {
             }
         } else {
             return Err(MessageError::Warn(
-                "received sedp message without serializedPayload".to_string(),
+                "received sedp message whitch set data flag but without serializedPayload"
+                    .to_string(),
             ));
         };
         let reader_proxy = if let Some(participant_data) =
@@ -975,7 +1349,9 @@ impl MessageReceiver {
             }
         }
         match readers.get_mut(&EntityId::SEDP_BUILTIN_SUBSCRIPTIONS_DETECTOR) {
-            Some(r) => r.add_change(self.source_guid_prefix, change),
+            Some(r) => {
+                r.add_change(self.source_guid_prefix, change, data_msg_kind);
+            }
             None => {
                 return Err(MessageError::Error(
                     "not find sedp_builtin_subscription_reader".to_string(),
@@ -987,9 +1363,10 @@ impl MessageReceiver {
     fn handle_participant_message(
         &mut self,
         data: Data,
-        change: CacheChange,
+        change: CacheChangeIng,
         ts: Timestamp,
-        readers: &mut BTreeMap<EntityId, Reader>,
+        data_msg_kind: DataMsgKind,
+        readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
     ) -> Result<(), MessageError> {
         let deserialized = if let Some(sp) = data.serialized_payload.as_ref() {
             let bytes = sp.to_bytes();
@@ -1066,7 +1443,7 @@ impl MessageReceiver {
             }
         }
         match readers.get_mut(&EntityId::P2P_BUILTIN_PARTICIPANT_MESSAGE_READER) {
-            Some(r) => r.add_change(self.source_guid_prefix, change),
+            Some(r) => r.add_change(self.source_guid_prefix, change, data_msg_kind),
             None => {
                 return Err(MessageError::Error(
                     "not find p2p_builtin_participant_reader".to_string(),
@@ -1087,7 +1464,7 @@ impl MessageReceiver {
         &self,
         gap: Gap,
         flag: BitFlags<GapFlag>,
-        readers: &mut BTreeMap<EntityId, Reader>,
+        readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
     ) -> Result<(), MessageError> {
         // rtps 2.3 spec 8.3.7.4 Gap
 
@@ -1128,7 +1505,7 @@ impl MessageReceiver {
         &mut self,
         heartbeat: Heartbeat,
         flag: BitFlags<HeartbeatFlag>,
-        readers: &mut BTreeMap<EntityId, Reader>,
+        readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
     ) -> Result<(), MessageError> {
         // rtps 2.3 spec 8.3.7.5 Heartbeat
 

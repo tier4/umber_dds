@@ -5,7 +5,7 @@ use syn::{parse_macro_input, Data, DataStruct, DeriveInput, Fields, LitStr};
 
 /// Derives the `DdsData` trait for a struct, providing DDS key generation and type naming.
 ///
-/// This macro automatically implements the `gen_key`, `type_name`, and `is_with_key`
+/// This macro automatically implements the `gen_key`, `gen_key_holder`, `type_name`, and `is_with_key`
 /// functions required for DDS communication. Note that these methods are primarily
 /// intended for internal use by the library.
 ///
@@ -20,11 +20,17 @@ use syn::{parse_macro_input, Data, DataStruct, DeriveInput, Fields, LitStr};
 /// * `#[dds_data(type_name = "CustomName")]`: (Optional) Overrides the default type name.
 ///   If omitted, the struct's exact Rust identifier is used.
 ///
+/// ## KeyHolder Generation (`gen_key_holder`)
+/// To support DDS Instances, the macro extracts fields marked with `#[key]` into a separate
+/// public struct named `{StructName}KeyHolder`.
+/// * This generated struct automatically implements `speedy::Writable`, `Clone`, `Debug`, and `PartialEq`.
+/// * If no fields are marked with `#[key]`, the associated `KeyHolder` type defaults to the unit type `()`.
+///
 /// ## Key Generation Logic (`gen_key`)
 /// When calculating the `KeyHash`, the macro extracts fields marked with `#[key]`,
-/// serializes them in Big Endian format, and applies the following rules:
-/// 1. **Length <= 16 bytes:** Padded with trailing zeros (`0`) to exactly 16 bytes.
-/// 2. **Length > 16 bytes:** Computes an MD5 hash of the bytes and uses the 16-byte digest.
+/// serializes them in Big Endian format, and applies the following RTPS specification rules:
+/// 1. **Maximum serialized length <= 16 bytes:** Padded with trailing zeros (`0`) to exactly 16 bytes.
+/// 2. **Maximum serialized length > 16 bytes:** Computes an MD5 hash of the bytes and uses the 16-byte digest.
 #[proc_macro_derive(DdsData, attributes(key, dds_data))]
 pub fn derive_ddsdata(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -67,23 +73,17 @@ pub fn derive_ddsdata(input: TokenStream) -> TokenStream {
     };
 
     let keys_count = keys.len();
-
     let is_with_key_val = keys_count != 0;
 
-    let gen_key_body = if keys_count == 0 {
-        quote! {
-            None
-        }
+    let (key_holder_type, key_holder_def, gen_key_holder_body, gen_key_body) = if keys_count == 0 {
+        (quote! { () }, quote! {}, quote! { None }, quote! { None })
     } else {
-        // create wrapper struct for gen_key().
-        let wrapper_name = syn::Ident::new(&format!("{}KeyWrapper", name), name.span());
+        let wrapper_name = syn::Ident::new(&format!("{}KeyHolder", name), name.span());
 
-        // definition of wrapper struct field
         let wrapper_fields = keys.iter().map(|(ident, ty)| {
-            quote! { #ident: #ty }
+            quote! { pub #ident: #ty }
         });
 
-        // initialization of wrapper struct field
         let wrapper_init = keys.iter().map(|(ident, _ty)| {
             quote! { #ident: self.#ident.clone() }
         });
@@ -93,9 +93,9 @@ pub fn derive_ddsdata(input: TokenStream) -> TokenStream {
             quote! { #write_stmt }
         });
 
-        quote! {
-            #[derive(Clone)]
-            struct #wrapper_name {
+        let def = quote! {
+            #[derive(Clone, Debug, PartialEq)]
+            pub struct #wrapper_name {
                 #(#wrapper_fields),*
             }
 
@@ -107,30 +107,61 @@ pub fn derive_ddsdata(input: TokenStream) -> TokenStream {
                     Ok(())
                 }
             }
+        };
 
-            let wrapper = #wrapper_name {
+        let holder_body = quote! {
+            Some(#wrapper_name {
                 #(#wrapper_init),*
-            };
+            })
+        };
 
-            let mut result = wrapper.write_to_vec_with_ctx(speedy::Endianness::BigEndian).unwrap();
+        let mut max_cdr_size = 0usize;
+        let mut is_bounded = true;
+        for (_, ty) in &keys {
+            if !get_type_max_size(ty, &mut max_cdr_size) {
+                is_bounded = false;
+                break;
+            }
+        }
 
-            let rlen = result.len();
-            if rlen <= 16 {
-                for _ in 0..(16-rlen) {
-                    result.push(0);
-                }
-                Some(KeyHash::new(&result[0 .. 16]))
-            } else {
+        let use_md5 = !is_bounded || max_cdr_size > 16;
+
+        let key_body = if use_md5 {
+            quote! {
+                let wrapper = self.gen_key_holder()?;
+                let result = wrapper.write_to_vec_with_ctx(speedy::Endianness::BigEndian).unwrap();
                 let md5 = md5::compute(result);
                 Some(KeyHash::new(&md5.0))
             }
-        }
+        } else {
+            quote! {
+                let wrapper = self.gen_key_holder()?;
+                let mut result = wrapper.write_to_vec_with_ctx(speedy::Endianness::BigEndian).unwrap();
+                let rlen = result.len();
+                if rlen < 16 {
+                    for _ in 0..(16 - rlen) {
+                        result.push(0);
+                    }
+                }
+                Some(KeyHash::new(&result[0 .. 16]))
+            }
+        };
+
+        (quote! { #wrapper_name }, def, holder_body, key_body)
     };
 
     let expanded = quote! {
+        #key_holder_def
+
         impl DdsData for #name {
+            type KeyHolder = #key_holder_type;
+
             fn gen_key(&self) -> Option<KeyHash> {
                 #gen_key_body
+            }
+
+            fn gen_key_holder(&self) -> Option<Self::KeyHolder> {
+                #gen_key_holder_body
             }
 
             fn type_name() -> String {
@@ -144,6 +175,46 @@ pub fn derive_ddsdata(input: TokenStream) -> TokenStream {
     };
 
     TokenStream::from(expanded)
+}
+
+/// Evaluates the maximum serialized size of a type.
+/// Returns `true` if the type has a known bounded size, updating `offset`.
+/// Returns `false` if the type is dynamically sized or unknown.
+fn get_type_max_size(ty: &syn::Type, offset: &mut usize) -> bool {
+    let type_string = quote!(#ty).to_string().replace(" ", "");
+
+    if let Some((inner_ty, len)) = get_array_info(ty) {
+        for _ in 0..len {
+            if !get_type_max_size(inner_ty, offset) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if get_vec_inner_type(ty).is_some()
+        || get_map_info(ty).is_some()
+        || type_string.contains("String")
+    {
+        return false;
+    }
+
+    let align_and_size = match type_string.as_str() {
+        "u8" | "i8" | "bool" | "char" => Some((1, 1)),
+        "u16" | "i16" => Some((2, 2)),
+        "u32" | "i32" | "f32" => Some((4, 4)),
+        "u64" | "i64" | "f64" => Some((8, 8)),
+        _ => None,
+    };
+
+    if let Some((align, size)) = align_and_size {
+        let pad = (align - (*offset % align)) % align;
+        *offset += pad;
+        *offset += size;
+        return true;
+    }
+
+    false
 }
 
 /// Vec<T> -> T

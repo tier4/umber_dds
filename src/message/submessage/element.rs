@@ -17,15 +17,18 @@ pub(crate) use {
     inforeply_ip4::InfoReplyIp4, infosrc::InfoSource, infots::InfoTimestamp, nackfrag::NackFrag,
 };
 
-use crate::structure::Duration;
+use crate::message::message_receiver::MessageError;
 use crate::structure::ParameterId;
 use crate::utils::pad_len;
+use crate::KeyHash;
 use alloc::fmt;
 use bytes::{BufMut, Bytes, BytesMut};
 use core::cmp::{max, min};
 use core::ops::{Add, AddAssign};
 use core::ops::{Sub, SubAssign};
 use core::time::Duration as CoreDuration;
+use enumflags2::{bitflags, BitFlags};
+use log::warn;
 use speedy::{Context, Endianness, Readable, Reader, Writable, Writer};
 use std::io::{self, Read};
 use std::net::Ipv4Addr;
@@ -178,18 +181,131 @@ pub struct NumberSet<T> {
     pub bitmap: Vec<u32>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy)]
+#[bitflags]
+#[repr(u8)]
+pub enum StatusInfoFlag {
+    Disposed = 0b001,
+    Unregistered = 0b010,
+    Filtered = 0b100, // rtps v2.5
+}
+
+impl StatusInfoFlag {
+    pub fn from_u8(n: u8) -> BitFlags<StatusInfoFlag> {
+        let d = (n & 0b001) == 0b001;
+        let u = (n & 0b010) == 0b010;
+        let f = (n & 0b100) == 0b100;
+        let mut flag = BitFlags::<StatusInfoFlag>::empty();
+        if d {
+            flag |= StatusInfoFlag::Disposed;
+        }
+        if u {
+            flag |= StatusInfoFlag::Unregistered;
+        }
+        if f {
+            flag |= StatusInfoFlag::Filtered;
+        }
+        flag
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub struct InlineQos {
+    pub status_info: Option<BitFlags<StatusInfoFlag>>,
+    pub key_hash: Option<KeyHash>,
+}
+
+impl InlineQos {
+    pub fn empty() -> Self {
+        Self {
+            status_info: None,
+            key_hash: None,
+        }
+    }
+    pub fn from_parameter_list(param_lsit: &ParameterList) -> Result<Self, MessageError> {
+        let mut status_info = None;
+        let mut key_hash = None;
+        for param in &param_lsit.parameters {
+            match param.parameter_id {
+                ParameterId::PID_KEY_HASH => {
+                    key_hash = match KeyHash::read_from_buffer_with_ctx(
+                        Endianness::LittleEndian,
+                        &param.value,
+                    ) {
+                        Ok(kh) => Some(kh),
+                        Err(e) => {
+                            return Err(MessageError::Error(format!(
+                                "failed deseriarize KeyHash in InlineQos: {}",
+                                e
+                            )))
+                        }
+                    }
+                }
+                ParameterId::PID_STATUS_INFO => {
+                    if param.value.len() != 4{
+                        return Err(MessageError::Error(format!("failed deseriarize StatusInfo in InlineQos: format if wrong. '{:?}'", param.value)));
+                    }
+                    let flag_u8 = param.value[3];
+                    status_info = Some(StatusInfoFlag::from_u8(flag_u8));
+                }
+                ParameterId::PID_SENTINEL => break,
+                pid => warn!("received DATA with inlineQos. It include unsupported parameter: pid: 0x{:04x}, parameter: {:?}", pid.value, param.value),
+            }
+        }
+        Ok(Self {
+            status_info,
+            key_hash,
+        })
+    }
+    pub fn as_parameter_list(&self) -> ParameterList {
+        let mut param_list = ParameterList::new();
+        if let Some(si) = self.status_info {
+            let param = Parameter::new(ParameterId::PID_STATUS_INFO, vec![0, 0, 0, si.bits()]);
+            param_list.add_parameter(param);
+        }
+        if let Some(kh) = self.key_hash {
+            let param = Parameter::new(ParameterId::PID_KEY_HASH, kh.to_vec_u8());
+            param_list.add_parameter(param);
+        }
+        param_list
+    }
+}
+
+#[derive(PartialEq, Eq, Clone)]
 pub struct Parameter {
-    parameter_id: ParameterId,
+    pub parameter_id: ParameterId,
     // length: i16,
     // RTPS 2.3 spec 9.4.2.11 ParameterList show Parameter contains length,
     // but it need only deseriarize time
-    value: Vec<u8>,
+    pub value: Vec<u8>,
 }
 
-#[derive(Default, PartialEq)]
+impl Parameter {
+    pub fn new(id: ParameterId, value: Vec<u8>) -> Self {
+        Self {
+            parameter_id: id,
+            value,
+        }
+    }
+}
+
+#[derive(Default, PartialEq, Eq, Clone)]
 pub struct ParameterList {
-    parameters: Vec<Parameter>,
+    pub parameters: Vec<Parameter>,
+}
+
+impl ParameterList {
+    pub fn new() -> Self {
+        Self {
+            parameters: Vec::new(),
+        }
+    }
+    pub fn add_parameter(&mut self, parameter: Parameter) {
+        self.parameters.push(parameter)
+    }
+    pub fn _add_parameters(&mut self, mut parameters: Vec<Parameter>) {
+        self.parameters.append(&mut parameters)
+    }
 }
 
 impl<'a, C: Context> Readable<'a, C> for ParameterList {
@@ -235,12 +351,12 @@ impl<C: Context> Writable<C> for ParameterList {
     }
 }
 
-#[derive(PartialEq, Eq, Readable, Writable, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Readable, Writable, Clone, Copy, Debug, PartialOrd, Ord)]
 pub struct Timestamp {
     // time in seconds
-    pub seconds: u32,
+    pub(crate) seconds: u32,
     // time in seconds/2^32
-    pub fraction: u32,
+    pub(crate) fraction: u32,
 }
 
 #[allow(dead_code)]
@@ -267,26 +383,106 @@ impl Timestamp {
             fraction: fraction as u32,
         })
     }
+
+    /// Returns an `Option<(i64, u32)>` compatible with `chrono::DateTime::from_timestamp(secs, nsecs)`.
+    ///
+    /// Returns `None` if `self` is [`Self::TIME_INVALID`] or [`Self::TIME_INFINITE`].
+    pub const fn as_timestamp(&self) -> Option<(i64, u32)> {
+        if matches!(*self, Timestamp::TIME_INVALID | Timestamp::TIME_INFINITE) {
+            return None;
+        }
+        let secs = self.seconds as i64;
+        let nsecs = (((self.fraction as u64) * 1_000_000_000) >> 32) as u32;
+        Some((secs, nsecs))
+    }
+
+    /// Returns an `Option<i64>` compatible with `chrono::DateTime::from_timestamp_secs(secs)`.
+    ///
+    /// Returns `None` if `self` is [`Self::TIME_INVALID`] or [`Self::TIME_INFINITE`].
+    pub const fn as_timestamp_secs(&self) -> Option<i64> {
+        if matches!(*self, Timestamp::TIME_INVALID | Timestamp::TIME_INFINITE) {
+            return None;
+        }
+        Some(self.seconds as i64)
+    }
+
+    /// Returns an `Option<i64>` compatible with `chrono::DateTime::from_timestamp_millis(millis)`.
+    ///
+    /// Returns `None` if `self` is [`Self::TIME_INVALID`] or [`Self::TIME_INFINITE`].
+    pub const fn as_timestamp_millis(&self) -> Option<i64> {
+        if matches!(*self, Timestamp::TIME_INVALID | Timestamp::TIME_INFINITE) {
+            return None;
+        }
+        let millis = ((self.fraction as u64) * 1_000) >> 32;
+        Some((self.seconds as i64) * 1_000 + (millis as i64))
+    }
+
+    /// Returns an `Option<i64>` compatible with `chrono::DateTime::from_timestamp_micros(micros)`.
+    ///
+    /// Returns `None` if `self` is [`Self::TIME_INVALID`] or [`Self::TIME_INFINITE`].
+    pub const fn as_timestamp_micros(&self) -> Option<i64> {
+        if matches!(*self, Timestamp::TIME_INVALID | Timestamp::TIME_INFINITE) {
+            return None;
+        }
+        let micros = ((self.fraction as u64) * 1_000_000) >> 32;
+        Some((self.seconds as i64) * 1_000_000 + (micros as i64))
+    }
+
+    /// Returns an `Option<i64>` compatible with `chrono::DateTime::from_timestamp_nanos(nanos)`.
+    ///
+    /// Returns `None` if `self` is [`Self::TIME_INVALID`] or [`Self::TIME_INFINITE`].
+    pub const fn as_timestamp_nanos(&self) -> Option<i64> {
+        if matches!(*self, Timestamp::TIME_INVALID | Timestamp::TIME_INFINITE) {
+            return None;
+        }
+        let nanos = ((self.fraction as u64) * 1_000_000_000) >> 32;
+        Some((self.seconds as i64) * 1_000_000_000 + (nanos as i64))
+    }
+
+    /// Packs `seconds` and `fraction` into a Q32.32 fixed-point `u64`.
+    #[inline]
+    const fn as_q32_32(&self) -> u64 {
+        ((self.seconds as u64) << 32) | (self.fraction as u64)
+    }
+
+    /// Converts a Q32.32 fixed-point difference into a [`Duration`].
+    #[inline]
+    const fn duration_from_q32_32(diff: u64) -> CoreDuration {
+        let secs = diff >> 32;
+        let frac = (diff as u32) as u64;
+        let nanos = ((frac * 1_000_000_000) >> 32) as u32;
+        CoreDuration::new(secs, nanos)
+    }
+
+    /// Returns the amount of time elapsed from another timestamp to this one,
+    /// or `None` if that timestamp is later than this one.
+    ///
+    /// Returns `None` if either `self` or `earlier` is [`Self::TIME_INVALID`] or [`Self::TIME_INFINITE`].
+    pub const fn checked_duration_since(&self, earlier: &Self) -> Option<CoreDuration> {
+        if matches!(*self, Timestamp::TIME_INVALID | Timestamp::TIME_INFINITE)
+            || matches!(*earlier, Timestamp::TIME_INVALID | Timestamp::TIME_INFINITE)
+        {
+            return None;
+        }
+        let lhs = self.as_q32_32();
+        let rhs = earlier.as_q32_32();
+        if lhs < rhs {
+            return None;
+        }
+        Some(Self::duration_from_q32_32(lhs - rhs))
+    }
 }
 
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}.{}", self.seconds, self.fraction)
-    }
-}
-
-impl Sub for Timestamp {
-    type Output = CoreDuration;
-
-    fn sub(self, rhs: Self) -> Self::Output {
-        let lsec = self.seconds as i64;
-        let lnanos = (1_000_000_000 * self.fraction as u64 / (1_u64 << 32)) as i64;
-        let l = lsec * 1_000_000_000 + lnanos;
-        let rsec = rhs.seconds as i64;
-        let rnanos = (1_000_000_000 * rhs.fraction as u64 / (1_u64 << 32)) as i64;
-        let r = rsec * 1_000_000_000 + rnanos;
-
-        Duration::from_nanos(l - r).into()
+        match *self {
+            Self::TIME_INVALID => write!(f, "TIME_INVALID"),
+            Self::TIME_INFINITE => write!(f, "TIME_INFINITE"),
+            _ => {
+                let nanos = ((self.fraction as u64) * 1_000_000_000) >> 32;
+                write!(f, "{}.{:09}", self.seconds, nanos)
+            }
+        }
     }
 }
 
@@ -294,6 +490,12 @@ impl Add<CoreDuration> for Timestamp {
     type Output = Self;
 
     fn add(self, rhs: CoreDuration) -> Self::Output {
+        if self == Self::TIME_INVALID {
+            return Self::TIME_INVALID;
+        }
+        if self == Self::TIME_INFINITE {
+            return Self::TIME_INFINITE;
+        }
         let mut secs = self.seconds as u64 + rhs.as_secs();
         let added_fraction = (rhs.subsec_nanos() as u64 * (1u64 << 32)) / 1_000_000_000;
         let (new_fraction, overflow) = self.fraction.overflowing_add(added_fraction as u32);
@@ -427,7 +629,7 @@ impl fmt::Display for Locator {
 
 pub type LocatorList = Vec<Locator>;
 
-#[derive(Readable, Writable, Clone, Copy, PartialEq, Eq)]
+#[derive(Readable, Writable, Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RepresentationIdentifier {
     bytes: [u8; 2],
 }

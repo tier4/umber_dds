@@ -10,8 +10,9 @@ use super::{
     },
     Header, Message,
 };
-use crate::rtps::cache::CacheChange;
-use crate::structure::{EntityId, GuidPrefix};
+use crate::dds::key::KeyHash;
+use crate::rtps::cache::{CacheChange, PayloadKind};
+use crate::structure::{EntityId, GuidPrefix, ParameterId};
 use speedy::Endianness;
 
 pub struct MessageBuilder {
@@ -143,22 +144,71 @@ impl MessageBuilder {
         writer_id: EntityId,
         reader_id: EntityId,
         cache_change: &CacheChange,
+        key_hash: Option<KeyHash>,
     ) {
         let mut data_flag = DataFlag::from_enndianness(endiannes);
         let payload_length;
         let serialized_payload = cache_change.data_value();
         if let Some(payload) = serialized_payload {
-            data_flag |= DataFlag::Data;
-            payload_length = 4 + payload.value.len();
+            match cache_change.payload_kind {
+                PayloadKind::Data => {
+                    payload_length = 4 + payload.value.len();
+                    data_flag |= DataFlag::Data;
+                }
+                PayloadKind::Key => {
+                    payload_length = 4 + payload.value.len();
+                    data_flag |= DataFlag::Key;
+                }
+                PayloadKind::Empty => payload_length = 0,
+            }
         } else {
             payload_length = 0;
         }
-        let inline_qos_len = 0;
+        let mut have_inline_qos = false;
+        let mut inline_qos_params = ParameterList::new();
+        let mut inline_qos_len = 0;
+        let mut add_key_cache = false;
+        if let Some(kh) = key_hash {
+            data_flag |= DataFlag::InlineQos;
+            have_inline_qos = true;
+            let kh_param = Parameter::new(ParameterId::PID_KEY_HASH, kh.to_vec_u8());
+            inline_qos_params.add_parameter(kh_param);
+            inline_qos_len += 20;
+            add_key_cache = true;
+        }
+        if let Some(iq) = cache_change.inline_qos.as_ref() {
+            data_flag |= DataFlag::InlineQos;
+            have_inline_qos = true;
+            for param in &iq.as_parameter_list().parameters {
+                match param.parameter_id {
+                    ParameterId::PID_STATUS_INFO => {
+                        inline_qos_params.add_parameter(param.clone());
+                        inline_qos_len += 8;
+                    }
+                    ParameterId::PID_KEY_HASH => {
+                        if !add_key_cache {
+                            inline_qos_params.add_parameter(param.clone());
+                            inline_qos_len += 20;
+                        }
+                    }
+                    pid => panic!(
+                        "MessageBuilder receive unkown inlineQos whose pid is 0x{:02x}",
+                        pid.value
+                    ),
+                }
+            }
+        }
+        let inline_qos = if have_inline_qos {
+            inline_qos_len += 4; // sentinel
+            Some(inline_qos_params)
+        } else {
+            None
+        };
         let data = Data::new(
             reader_id,
             writer_id,
             cache_change.sequence_number,
-            None,
+            inline_qos,
             serialized_payload.cloned(),
         );
         let data_body = SubMessageBody::Entity(EntitySubmessage::Data(data, data_flag));

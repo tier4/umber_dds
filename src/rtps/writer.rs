@@ -1,4 +1,5 @@
 use crate::dds::{
+    key::KeyHash,
     qos::{
         policy::{Durability, HistoryQosKind, ReliabilityQosKind},
         DataReaderQosPolicies, DataWriterQosPolicies,
@@ -18,14 +19,13 @@ use crate::message::{
 use crate::network::udp_sender::UdpSender;
 use crate::rtps::cache::{
     CacheChange, ChangeForReaderStatusKind, ChangeKind, HCKey, HistoryCache, HistoryCacheType,
-    InstantHandle,
+    InstanceHandle, PayloadKind,
 };
 use crate::rtps::reader_locator::ReaderLocator;
 use crate::structure::{
     Duration, EntityId, GuidPrefix, RTPSEntity, ReaderProxy, TopicKind, WriterProxy, GUID,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::rc::Rc;
 use alloc::sync::Arc;
 use awkernel_sync::rwlock::RwLock;
 use core::net::Ipv4Addr;
@@ -36,8 +36,8 @@ use mio_v06::Token;
 use speedy::{Endianness, Writable};
 
 pub enum WriterTimer {
-    Nack(EntityId, GUID),             // self.entity_id, Reader GUID
-    Deadline(EntityId, CoreDuration), // self.entity_id, deadline.period
+    Nack(EntityId, GUID),                             // self.entity_id, Reader GUID
+    Deadline(EntityId, InstanceHandle, CoreDuration), // self.entity_id, InstanceHandle, deadline.period
 }
 
 /// RTPS StatefulWriter
@@ -62,13 +62,14 @@ pub struct Writer {
     matched_readers: BTreeMap<GUID, ReaderProxy>,
     total_matched_readers: BTreeSet<GUID>,
     // This implementation spesific
+    is_keyed: bool,
     topic: Topic,
     qos: DataWriterQosPolicies,
     endianness: Endianness,
     pub writer_command_receiver: mio_channel::Receiver<WriterCmd>,
     writer_state_notifier: mio_channel::Sender<DataWriterStatusChanged>,
     participant_msg_cmd_sender: mio_channel::SyncSender<ParticipantMessageCmd>,
-    udp_sender: Rc<UdpSender>,
+    udp_sender: Arc<UdpSender>,
     hb_counter: Count,
     an_state: AckNackState,
     unmatch_count: i32,
@@ -83,7 +84,7 @@ enum AckNackState {
 }
 
 impl Writer {
-    pub fn new(wi: WriterIngredients, udp_sender: Rc<UdpSender>) -> (Self, Option<WriterTimer>) {
+    pub fn new(wi: WriterIngredients, udp_sender: Arc<UdpSender>) -> (Self, Option<WriterTimer>) {
         let mut msg = String::new();
         msg += "\tunicast locators\n";
         for loc in &wi.unicast_locator_list {
@@ -104,10 +105,15 @@ impl Writer {
         writer_cache.write().add_empty_change(wi.guid);
         let deadline_period = wi.qos.deadline().period;
         let wt = if deadline_period != Duration::INFINITE {
-            Some(WriterTimer::Deadline(
-                wi.guid.entity_id,
-                deadline_period.into(),
-            ))
+            if !wi.is_keyed {
+                Some(WriterTimer::Deadline(
+                    wi.guid.entity_id,
+                    InstanceHandle::HANDLE_NO_KEY,
+                    deadline_period.into(),
+                ))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -127,6 +133,7 @@ impl Writer {
                 _reader_locators: Vec::new(),
                 matched_readers: BTreeMap::new(),
                 total_matched_readers: BTreeSet::new(),
+                is_keyed: wi.is_keyed,
                 topic: wi.topic,
                 qos: wi.qos,
                 endianness: Endianness::LittleEndian,
@@ -197,8 +204,8 @@ impl Writer {
         while let Ok(cmd) = self.writer_command_receiver.try_recv() {
             match cmd {
                 WriterCmd::WriteData => {
-                    if let Some(wt) = self.handle_write_data_cmd() {
-                        wtv.push(wt);
+                    if let Some(mut wt) = self.handle_write_data_cmd() {
+                        wtv.append(&mut wt);
                     }
                 }
                 WriterCmd::AssertLiveliness => self.assert_liveliness_manually(),
@@ -219,7 +226,10 @@ impl Writer {
         }
         let writer_cache = self.writer_cache.read();
         if let Some(ts) = writer_cache.get_last_added_ts(self.guid) {
-            let elapse = Timestamp::now().expect("failed to get Timestamp::now()") - *ts;
+            let elapse = Timestamp::now()
+                .expect("failed to get Timestamp::now()")
+                .checked_duration_since(ts)
+                .unwrap();
             if elapse > ld.into() {
                 let data = ParticipantMessageData::new(
                     self.guid_prefix(),
@@ -244,66 +254,75 @@ impl Writer {
         self.send_heart_beat(true);
     }
 
-    fn handle_write_data_cmd(&mut self) -> Option<WriterTimer> {
+    fn handle_write_data_cmd(&mut self) -> Option<Vec<WriterTimer>> {
         self.is_alive = true;
 
-        let wt: Option<WriterTimer>;
+        let mut wt: Vec<WriterTimer> = Vec::new();
 
         // get changes from HistoryCache and register it to cache_state of ReaderProxy
         let history = self.qos.history();
         let hkind = history.kind;
         let hdepth = history.depth;
         let durability = self.qos.durability();
-        let seq_nums = self.writer_cache.write().get_unprocessed();
-        debug!(
-            "handle_write_data_cmd: unprocessed {:?}\n\tWriter: {}",
-            seq_nums, self.guid
-        );
+        let unprocessed = self.writer_cache.write().get_unprocessed();
 
-        let oldest_unprocessed = match seq_nums.first() {
-            Some(v) => *v,
-            None => {
-                // called Writer::handle_write_data_cmd but writer_cache.unprocessed is empty.
-                // This decrease occurs when multiple data samples are written to the same DataWriter
-                // within a short period of time.
-                wt = None;
-                return wt;
-            }
-        };
-        for (i, seq_num) in seq_nums.iter().rev().enumerate() {
-            for reader_proxy in self.matched_readers.values_mut() {
-                reader_proxy.update_cache_state(
-                    *seq_num,
-                    /* TODO: if DDS_FILTER(reader_proxy, change) { false } else { true }, */
-                    match hkind {
-                        HistoryQosKind::KeepAll => true,
-                        HistoryQosKind::KeepLast => match durability {
-                            // to keep only the latest hdepth changes
-                            Durability::Volatile => i < hdepth as usize,
-                            // to retaine one additional Change
-                            Durability::TransientLocal => i <= hdepth as usize,
+        for (ih, seq_nums) in unprocessed.iter() {
+            debug!(
+                "handle_write_data_cmd: unprocessed {:?}\n\tWriter: {}\n\t{}",
+                seq_nums, self.guid, ih
+            );
+
+            let oldest_unprocessed = match seq_nums.first() {
+                Some(v) => *v,
+                None => {
+                    // called Writer::handle_write_data_cmd but writer_cache.unprocessed is empty.
+                    // This decrease occurs when multiple data samples are written to the same DataWriter
+                    // within a short period of time.
+                    return if wt.is_empty() { None } else { Some(wt) };
+                }
+            };
+
+            let deadline_period = self.qos.deadline().period;
+
+            for (i, seq_num) in seq_nums.iter().rev().enumerate() {
+                for reader_proxy in self.matched_readers.values_mut() {
+                    reader_proxy.update_cache_state(
+                        *seq_num,
+                        /* TODO: if DDS_FILTER(reader_proxy, change) { false } else { true }, */
+                        match hkind {
+                            HistoryQosKind::KeepAll => true,
+                            HistoryQosKind::KeepLast => match durability {
+                                // to keep only the latest hdepth changes
+                                Durability::Volatile => i < hdepth as usize,
+                                // to retaine one additional Change
+                                Durability::TransientLocal => i <= hdepth as usize,
+                            },
                         },
-                    },
-                    if self.push_mode {
-                        ChangeForReaderStatusKind::Unsent
-                    } else {
-                        ChangeForReaderStatusKind::Unacknowledged
-                    },
-                )
+                        if self.push_mode {
+                            ChangeForReaderStatusKind::Unsent
+                        } else {
+                            ChangeForReaderStatusKind::Unacknowledged
+                        },
+                    )
+                }
+                if let Some(aa_change) = self.writer_cache.read().get_change(self.guid, *seq_num) {
+                    if deadline_period != Duration::INFINITE {
+                        let ih = if self.is_keyed {
+                            aa_change.instance_handle
+                        } else {
+                            InstanceHandle::HANDLE_NO_KEY
+                        };
+                        wt.push(WriterTimer::Deadline(
+                            self.guid.entity_id,
+                            ih,
+                            deadline_period.into(),
+                        ));
+                    }
+                }
             }
-        }
-        if self.is_reliable() {
-            self.remove_acked_changes(oldest_unprocessed);
-        }
-
-        let deadline_period = self.qos.deadline().period;
-        if deadline_period != Duration::INFINITE {
-            wt = Some(WriterTimer::Deadline(
-                self.guid.entity_id,
-                deadline_period.into(),
-            ));
-        } else {
-            wt = None;
+            if self.is_reliable() {
+                self.remove_acked_changes(oldest_unprocessed);
+            }
         }
 
         let self_guid = self.guid();
@@ -336,26 +355,21 @@ impl Writer {
                     }
                 };
                 if change_for_reader.is_relevant {
-                    if let std::collections::btree_map::Entry::Vacant(e) =
-                        to_send_data.entry(seq_num)
-                    {
-                        e.insert(vec![(reader_guid, locator_list)]);
-                    } else {
-                        let vec = to_send_data.get_mut(&seq_num).unwrap();
-                        vec.push((reader_guid, locator_list));
-                    }
-                } else if let std::collections::btree_map::Entry::Vacant(e) =
-                    to_send_gap.entry(seq_num)
-                {
-                    e.insert(vec![(reader_guid, locator_list)]);
+                    to_send_data
+                        .entry(seq_num)
+                        .or_default()
+                        .push((reader_guid, locator_list));
                 } else {
-                    let vec = to_send_gap.get_mut(&seq_num).unwrap();
-                    vec.push((reader_guid, locator_list));
+                    to_send_gap
+                        .entry(seq_num)
+                        .or_default()
+                        .push((reader_guid, locator_list));
                 }
             }
         }
         for seq_num in to_send_data.keys() {
-            if let Some(aa_change) = self.writer_cache.read().get_change(self.guid, *seq_num) {
+            let hc = self.writer_cache.read();
+            if let Some(aa_change) = hc.get_change(self.guid, *seq_num) {
                 let reader_locators = to_send_data.get(seq_num).unwrap();
                 let send_list = Self::min_message_cover(reader_locators);
                 for (reid, loc) in send_list {
@@ -363,11 +377,17 @@ impl Writer {
                     let mut message_builder = MessageBuilder::new();
                     let time_stamp = Timestamp::now();
                     message_builder.info_ts(Endianness::LittleEndian, time_stamp);
+                    let key_hash = if self.is_keyed {
+                        hc.ih2kh(aa_change.instance_handle)
+                    } else {
+                        None
+                    };
                     message_builder.data(
                         Endianness::LittleEndian,
                         self.guid.entity_id,
                         reid,
                         aa_change,
+                        key_hash,
                     );
                     // TODO: piggybacking HB
                     let message = message_builder.build(self_guid_prefix);
@@ -379,6 +399,7 @@ impl Writer {
             } else {
                 unreachable!("Writer::handle_write_data_cmd, attempt to get non-existent change with HCKey {{ guid: {}, seq_num: {} }} from writer_cache", self.guid, seq_num.0)
             }
+            drop(hc);
             if !self.is_reliable() {
                 self.writer_cache
                     .write()
@@ -412,22 +433,41 @@ impl Writer {
                     .remove_change(&HCKey::new(self.guid, *seq_num), false);
             }
         }
-        wt
+        if wt.is_empty() {
+            None
+        } else {
+            Some(wt)
+        }
     }
 
     pub fn send_builtin_data_for_loc(
         &self,
         builtin_data: SerializedPayload,
+        builtin_data_kh: Option<KeyHash>,
+
         locator: Vec<Locator>,
     ) {
         let time_stamp = Timestamp::now().expect("failed to get Timestamp::now()");
+        let ih = {
+            let mut w = self.writer_cache.write();
+
+            let key_hash = builtin_data_kh.unwrap_or(KeyHash::ZERO);
+            w.key_hash2instance_handle(key_hash)
+                .unwrap_or(w.writer_register_instance(
+                    key_hash,
+                    self.qos.resource_limits(),
+                    self.is_keyed,
+                ))
+        };
         let a_change = CacheChange::new(
             ChangeKind::Alive,
             self.guid,
             SequenceNumber(1),
             time_stamp,
             Some(builtin_data),
-            InstantHandle {},
+            PayloadKind::Data,
+            None,
+            ih,
         );
         let mut message_builder = MessageBuilder::new();
         message_builder.info_ts(Endianness::LittleEndian, Some(time_stamp));
@@ -436,6 +476,7 @@ impl Writer {
             self.guid.entity_id,
             EntityId::SPDP_BUILTIN_PARTICIPANT_DETECTOR,
             &a_change,
+            None,
         );
         let message = message_builder.build(self.guid_prefix());
         let message_buf = message
@@ -605,21 +646,15 @@ impl Writer {
                     }
                 };
                 if change.is_relevant {
-                    if let std::collections::btree_map::Entry::Vacant(e) =
-                        to_send_data.entry(seq_num)
-                    {
-                        e.insert(vec![(reader_guid, locator_list)]);
-                    } else {
-                        let vec = to_send_data.get_mut(&seq_num).unwrap();
-                        vec.push((reader_guid, locator_list));
-                    }
-                } else if let std::collections::btree_map::Entry::Vacant(e) =
-                    to_send_gap.entry(seq_num)
-                {
-                    e.insert(vec![(reader_guid, locator_list)]);
+                    to_send_data
+                        .entry(seq_num)
+                        .or_default()
+                        .push((reader_guid, locator_list));
                 } else {
-                    let vec = to_send_gap.get_mut(&seq_num).unwrap();
-                    vec.push((reader_guid, locator_list));
+                    to_send_gap
+                        .entry(seq_num)
+                        .or_default()
+                        .push((reader_guid, locator_list));
                 }
             }
         } else {
@@ -637,11 +672,22 @@ impl Writer {
                     let mut message_builder = MessageBuilder::new();
                     let time_stamp = Timestamp::now();
                     message_builder.info_ts(Endianness::LittleEndian, time_stamp);
+                    let key_hash = if self.is_keyed && !self.entity_id().is_builtin() {
+                        if let Some(kh) = self.writer_cache.read().ih2kh(aa_change.instance_handle)
+                        {
+                            Some(kh)
+                        } else {
+                            unreachable!();
+                        }
+                    } else {
+                        None
+                    };
                     message_builder.data(
                         Endianness::LittleEndian,
                         self.guid.entity_id,
                         reid,
                         aa_change,
+                        key_hash,
                     );
                     let message = message_builder.build(self_guid_prefix);
                     let message_buf = message
@@ -764,7 +810,7 @@ impl Writer {
                 key.seq_num, self.guid.entity_id
             );
             self.writer_cache.write().remove_change(&key, false);
-            for (_guid, rp) in self.matched_readers.iter_mut() {
+            for rp in self.matched_readers.values_mut() {
                 rp.remove_cache_state(&key.seq_num);
             }
         }
@@ -968,7 +1014,10 @@ impl Writer {
             }
             let writer_cache = self.writer_cache.read();
             if let Some(ts) = writer_cache.get_last_added_ts(self.guid) {
-                let elapse = Timestamp::now().expect("failed to get Timestamp::now()") - *ts;
+                let elapse = Timestamp::now()
+                    .expect("failed to get Timestamp::now()")
+                    .checked_duration_since(ts)
+                    .unwrap();
                 if elapse > ld.into() {
                     self.unmatch_count += 1;
                     self.is_alive = false;
@@ -981,6 +1030,12 @@ impl Writer {
                 }
             }
         }
+    }
+
+    pub fn is_instance_alive(&self, instance_handle: InstanceHandle) -> bool {
+        self.writer_cache
+            .read()
+            .is_alive_local_instance(instance_handle)
     }
 
     pub fn notify_offered_deadline_missed(&self) {
@@ -1015,7 +1070,20 @@ impl Writer {
             .expect("failed to send data via chennel 'writer_state_notifier'");
     }
 
-    pub fn delete_reader_proxy(&mut self, guid_prefix: GuidPrefix) {
+    pub fn delete_reader_proxy(&mut self, guid: GUID) {
+        let to_delete: Vec<GUID> = self
+            .matched_readers
+            .keys()
+            .filter(|k| **k == guid)
+            .copied()
+            .collect();
+
+        for d in to_delete {
+            self.matched_reader_remove(d);
+        }
+    }
+
+    pub fn delete_reader_proxy_with_prefix(&mut self, guid_prefix: GuidPrefix) {
         let to_delete: Vec<GUID> = self
             .matched_readers
             .keys()
@@ -1026,6 +1094,10 @@ impl Writer {
         for d in to_delete {
             self.matched_reader_remove(d);
         }
+    }
+
+    pub fn is_contain_reader(&self, reader_guid: GUID) -> bool {
+        self.matched_readers.contains_key(&reader_guid)
     }
 
     pub fn heartbeat_period(&self) -> CoreDuration {
@@ -1122,6 +1194,7 @@ pub(crate) struct WriterIngredients {
     pub data_max_size_serialized: i32,
     pub(crate) whc: Arc<RwLock<HistoryCache>>,
     // This implementation spesific
+    pub is_keyed: bool,
     pub topic: Topic,
     pub qos: DataWriterQosPolicies,
     pub writer_command_receiver: mio_channel::Receiver<WriterCmd>,

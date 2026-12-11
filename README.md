@@ -132,6 +132,12 @@ At the beginning of this program, logging for Umber DDS behavior is initialized 
 
 This is used for test/test.sh.
 
+#### fleet_tracking_demo
+
+An application demonstrating DDS instances.
+
+For details, see [fleet_tracking_demo README](examples/fleet_tracking_demo/README.md).
+
 ## Interoperability
 - [x] Fast DDS
 - [x] RustDDS
@@ -149,8 +155,9 @@ This is used for test/test.sh.
 - [x] RTPS Writer Liveliness Protocol
 - [x] Logging
 - [x] Topics kinds: with_key and no_key
-- [ ] Instance
+- [x] Instance
 - [ ] InlineQoS
+    - [x] STATUS_INFO
 
 ### Supporting QoS
 
@@ -170,16 +177,16 @@ Unsuporting QoS can be set, but it dosn't effect behavior of Umber DDS.
 - [ ] DurabilityService
 - [ ] Presentaion
 - [ ] LatencyBudget
-- [ ] Ownership
-- [ ] OwnershipStrength
+- [x] Ownership
+- [x] OwnershipStrength
 - [ ] TimeBasedFilter
 - [ ] DestinationOrder
-- [X] ResourceLimits
+- [x] ResourceLimits
 - [ ] Partition
 - [ ] UserData
 - [ ] TopicData
 - [ ] GrupData
-- [ ] WriterDataLifecycle
+- [x] WriterDataLifecycle
 - [ ] ReaderDataLifecycle
 - [ ] TransportPrioriry
 - [ ] EntityFactory
